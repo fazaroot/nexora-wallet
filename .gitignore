@@ -29,3 +29,5 @@ vault*
 # Misc
 .DS_Store
 *.log
+
+frontend/.test-build/

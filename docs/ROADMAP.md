@@ -1,6 +1,6 @@
 # Roadmap & Status Phase
 
-Status per v1.0.1. "Berfungsi" berarti kode nyata terhubung dan
+Status per v1.0.2. "Berfungsi" berarti kode nyata terhubung dan
 teruji unit/build; bukti perangkat POCO M6 dicatat terpisah dan
 tidak diklaim sebelum Astr menguji.
 
@@ -24,7 +24,7 @@ tidak diklaim sebelum Astr menguji.
 - Relay MCP: HP online, Muse memanggil tools, draft muncul.
 - Auto-lock, FLAG_SECURE, performa Argon2id unlock.
 
-## Di luar scope v1.0.1
+## Di luar scope v1.0.2
 
 - Hardware wallet, multisig, account abstraction.
 - NFT, staking, bridge.

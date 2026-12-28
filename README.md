@@ -36,6 +36,22 @@ Cloudflare Workers untuk Muse AI.
   tools read-only + draft transaksi. AI tidak bisa signing, mengirim,
   atau mengakses private key/mnemonic.
 
+## v1.0.2 (masukan Astr 2026-12-29)
+
+- Konfirmasi backup wallet baru tanpa mengetik: kata frasa ditampilkan
+  teracak sebagai chip, ketuk untuk mengurutkan sesuai catatan; bisa
+  dibatalkan, tombol lanjut aktif hanya bila urutan benar.
+- Impor frasa dari dompet lain tanpa ketik manual penuh: slot 12/24
+  kata, ketik huruf awal lalu ketuk saran kata BIP-39, atau tempel
+  frasa utuh yang otomatis terpecah ke slot. Wordlist Inggris
+  terbundel lokal dari paket `@scure/bip39` lisensi MIT; validasi
+  checksum final tetap di Rust.
+- Kartu coin Beranda/Aset benar-benar terpisah (gap 17px, border +
+  radius + glow sendiri, tanpa kontainer bersama), animasi masuk
+  berurutan, efek tekan, shimmer saat loading, transisi halaman;
+  menghormati `prefers-reduced-motion`.
+- Palette orange + hitam soft di semua halaman.
+
 ## v1.0.1 (perbaikan tes POCO M6 2026-12-29)
 
 - RPC default Ethereum/Polygon/Sepolia diganti endpoint publik yang

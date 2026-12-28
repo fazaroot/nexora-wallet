@@ -55,6 +55,12 @@ jobs:
           npm run typecheck
           npm test
 
+      - name: Test frontend (logika frasa BIP-39)
+        working-directory: frontend
+        run: |
+          npm ci || npm install
+          npm test
+
       - name: Build APK (Rust + frontend + Gradle)
         run: ./scripts/build-android.sh
 

@@ -34,7 +34,7 @@ pub enum WalletError {
 impl fmt::Display for WalletError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WalletError::InvalidMnemonic(m) => write!(f, "Mnemonic tidak valid: {m}"),
+            WalletError::InvalidMnemonic(m) => write!(f, "Frasa pemulihan tidak cocok: {m}"),
             WalletError::InvalidPassword(m) => write!(f, "Password tidak valid: {m}"),
             WalletError::WrongPassword => write!(f, "Password salah"),
             WalletError::VaultAlreadyExists => {

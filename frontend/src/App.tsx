@@ -32,12 +32,20 @@ import {
   type WalletSettings,
   type WalletStatus,
 } from './bridge';
+import {
+  correctPrefixLength,
+  isKnownWord,
+  isOrderCorrect,
+  shuffledIndices,
+  splitPhrase,
+  suggestWords,
+} from './mnemonic';
 
 type Phase = 'loading' | 'browser' | 'error' | 'onboarding' | 'unlock' | 'main';
-type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'import';
+type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'confirm' | 'import';
 type Page = 'dashboard' | 'assets' | 'send' | 'swap' | 'ai' | 'settings' | 'history';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 
 const NETWORK_LABEL: Record<string, string> = {
   bitcoin: 'Bitcoin',
@@ -549,6 +557,7 @@ export default function App() {
   return (
     <div className="app">
       <Header sub="Dompet non-custodial multi-chain" pill={`v${APP_VERSION}`} />
+      <div key={page} className="page-enter">
       {page === 'dashboard' && (
         <Dashboard
           portfolio={portfolio}
@@ -637,6 +646,7 @@ export default function App() {
           onBack={() => setPage('dashboard')}
         />
       )}
+      </div>
       {selectedAsset ? (
         <AssetDetailModal
           asset={selectedAsset}
@@ -685,11 +695,20 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
   const [wordCount, setWordCount] = useState<12 | 24>(12);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
-  const [mnemonicInput, setMnemonicInput] = useState('');
   // Mnemonic hasil pembuatan: hanya di memori, ditampilkan sekali, lalu dibersihkan.
   const [mnemonic, setMnemonic] = useState('');
   const [pendingAddresses, setPendingAddresses] = useState<Address[]>([]);
   const [recorded, setRecorded] = useState(false);
+  // Konfirmasi backup: chip kata teracak diketuk untuk mengurutkan frasa.
+  const [chipOrder, setChipOrder] = useState<number[]>([]);
+  const [picked, setPicked] = useState<number[]>([]);
+  // Impor: slot kata dengan saran BIP-39, tanpa ketik manual penuh.
+  const [importCount, setImportCount] = useState<12 | 24>(12);
+  const [slots, setSlots] = useState<string[]>(() => Array(12).fill(''));
+  const [activeSlot, setActiveSlot] = useState(0);
+  const [showPaste, setShowPaste] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const slotRefs = useRef<(HTMLInputElement | null)[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -701,10 +720,33 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
         : '';
   const passwordValid = password.length >= 8 && confirm === password;
 
+  const mnemonicWords = mnemonic.split(/\s+/).filter(Boolean);
+  const pickedWords = picked.map((i) => mnemonicWords[i]);
+  const orderDone = picked.length === mnemonicWords.length && mnemonicWords.length > 0;
+  const orderCorrect = orderDone && isOrderCorrect(pickedWords, mnemonicWords);
+  const prefixOk = correctPrefixLength(pickedWords, mnemonicWords);
+
+  const filledSlots = slots.filter((w) => w.trim()).length;
+  const unknownSlots = slots
+    .map((w, i) => (w.trim() && !isKnownWord(w) ? i : -1))
+    .filter((i) => i >= 0);
+  const importReady =
+    filledSlots === importCount && unknownSlots.length === 0 && passwordValid;
+  const suggestions =
+    activeSlot >= 0 && slots[activeSlot] && !isKnownWord(slots[activeSlot])
+      ? suggestWords(slots[activeSlot])
+      : activeSlot >= 0 && slots[activeSlot]
+        ? suggestWords(slots[activeSlot]).filter((w) => w !== slots[activeSlot])
+        : [];
+
   const resetForm = () => {
     setPassword('');
     setConfirm('');
-    setMnemonicInput('');
+    setSlots(Array(importCount).fill(''));
+    setActiveSlot(0);
+    setPasteText('');
+    setShowPaste(false);
+    setPicked([]);
     setError('');
   };
 
@@ -717,6 +759,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
       setPassword('');
       setConfirm('');
       setRecorded(false);
+      setPicked([]);
       setStep('mnemonic');
     } catch (e) {
       setError(errText(e));
@@ -725,16 +768,111 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
     }
   };
 
+  const startConfirm = () => {
+    setChipOrder(shuffledIndices(mnemonicWords.length));
+    setPicked([]);
+    setStep('confirm');
+  };
+
+  const toggleChip = (idx: number) => {
+    setPicked((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
+    );
+  };
+
+  const finishCreate = () => {
+    const addrs = pendingAddresses;
+    setMnemonic('');
+    setPendingAddresses([]);
+    setPicked([]);
+    setChipOrder([]);
+    onDone(addrs);
+  };
+
+  const setImportWordCount = (n: 12 | 24) => {
+    setImportCount(n);
+    setSlots(Array(n).fill(''));
+    setActiveSlot(0);
+    setError('');
+  };
+
+  const focusSlot = (i: number) => {
+    setActiveSlot(i);
+    requestAnimationFrame(() => slotRefs.current[i]?.focus());
+  };
+
+  /** Isi slot mulai dari `from` dengan kata-kata (hasil tempel / ketik banyak kata). */
+  const fillSlots = (from: number, words: string[]) => {
+    setSlots((prev) => {
+      const next = [...prev];
+      words.slice(0, importCount - from).forEach((w, k) => {
+        next[from + k] = w;
+      });
+      return next;
+    });
+    const nextEmpty = Math.min(from + words.length, importCount - 1);
+    focusSlot(nextEmpty);
+  };
+
+  const onSlotChange = (i: number, value: string) => {
+    const words = splitPhrase(value);
+    if (words.length > 1 || /\s/.test(value.trim())) {
+      // Menempel frasa utuh (atau mengetik lalu spasi): pecah ke slot-slot.
+      if (words.length > 0) fillSlots(i, words);
+      return;
+    }
+    const clean = value.toLowerCase().replace(/[^a-z]/g, '');
+    setSlots((prev) => {
+      const next = [...prev];
+      next[i] = clean;
+      return next;
+    });
+  };
+
+  const pickSuggestion = (word: string) => {
+    setSlots((prev) => {
+      const next = [...prev];
+      next[activeSlot] = word;
+      return next;
+    });
+    if (activeSlot < importCount - 1) focusSlot(activeSlot + 1);
+  };
+
+  const applyPaste = () => {
+    const words = splitPhrase(pasteText);
+    if (words.length === 0) return;
+    if (words.length === 24 && importCount === 12) setImportCount(24);
+    if (words.length === 12 && importCount === 24) setImportCount(12);
+    const count = words.length === 24 ? 24 : words.length === 12 ? 12 : importCount;
+    setSlots(() => {
+      const next = Array(count).fill('');
+      words.slice(0, count).forEach((w, k) => { next[k] = w; });
+      return next;
+    });
+    setPasteText('');
+    setShowPaste(false);
+    setError(
+      words.length !== 12 && words.length !== 24
+        ? `Tempelan berisi ${words.length} kata; frasa pemulihan harus 12 atau 24 kata. Periksa lagi tempelannya.`
+        : '',
+    );
+  };
+
   const importWallet = async () => {
     setBusy(true); setError('');
     try {
-      const res = await bridge.importWallet(mnemonicInput.trim(), password);
-      setMnemonicInput('');
+      const res = await bridge.importWallet(slots.join(' '), password);
+      setSlots(Array(importCount).fill(''));
       setPassword('');
       setConfirm('');
       onDone(res.addresses);
     } catch (e) {
-      setError(errText(e));
+      const msg = errText(e);
+      setError(
+        /frasa|mnemonic|checksum|kata/i.test(msg)
+          ? 'Frasa pemulihan tidak cocok: ada kata yang salah eja atau urutannya keliru. Periksa lagi catatanmu, lalu coba lagi.'
+          : msg,
+      );
     } finally {
       setBusy(false);
     }
@@ -746,7 +884,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
 
       {step === 'choose' && (
         <>
-          <div className="card">
+          <div className="card page-enter">
             <h2>Belum Ada Wallet</h2>
             <p>
               Buat wallet baru atau impor frasa pemulihan yang sudah ada. Kunci privat
@@ -768,7 +906,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
       )}
 
       {step === 'create' && (
-        <div className="card">
+        <div className="card page-enter">
           <h2>Buat Wallet Baru</h2>
           <span className="field-label">Jumlah kata frasa pemulihan</span>
           <div className="segmented" role="group" aria-label="Jumlah kata">
@@ -808,7 +946,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
       )}
 
       {step === 'mnemonic' && (
-        <div className="card">
+        <div className="card page-enter">
           <h2>Frasa Pemulihan — Tampilkan Sekali</h2>
           <Warning>
             Tulis frasa ini di kertas dan simpan offline di tempat aman. Siapa pun yang
@@ -817,8 +955,10 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
             akan ditampilkan lagi.
           </Warning>
           <ol className="mnemonic-grid">
-            {mnemonic.split(/\s+/).filter(Boolean).map((word, i) => (
-              <li key={i}><span>{i + 1}</span>{word}</li>
+            {mnemonicWords.map((word, i) => (
+              <li key={i} style={{ animationDelay: `${i * 45}ms` }}>
+                <span>{i + 1}</span>{word}
+              </li>
             ))}
           </ol>
           <label className="check-row">
@@ -830,32 +970,199 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
             type="button"
             className="btn primary block"
             disabled={!recorded}
-            onClick={() => {
-              const addrs = pendingAddresses;
-              setMnemonic('');
-              setPendingAddresses([]);
-              onDone(addrs);
-            }}
+            onClick={startConfirm}
+          >
+            Sudah Dicatat, Verifikasi Urutan
+          </button>
+        </div>
+      )}
+
+      {step === 'confirm' && (
+        <div className="card page-enter">
+          <h2>Urutkan Frasa Pemulihanmu</h2>
+          <p>
+            Ketuk kata-kata di bawah sesuai urutan frasa yang baru kamu catat,
+            dari kata pertama sampai terakhir. Salah ketuk? Ketuk lagi katanya
+            untuk membatalkan. Tidak perlu mengetik apa pun.
+          </p>
+          <div className="phrase-slots" aria-label="Urutan kata yang dipilih">
+            {mnemonicWords.map((_, i) => (
+              <button
+                key={i}
+                type="button"
+                className={
+                  picked[i] !== undefined
+                    ? i < prefixOk
+                      ? 'phrase-slot filled ok'
+                      : 'phrase-slot filled'
+                    : 'phrase-slot'
+                }
+                disabled={picked[i] === undefined}
+                onClick={() => toggleChip(picked[i])}
+                aria-label={
+                  picked[i] !== undefined
+                    ? `Kata ke-${i + 1}: ${pickedWords[i]}, ketuk untuk membatalkan`
+                    : `Slot kata ke-${i + 1} masih kosong`
+                }
+              >
+                <span>{i + 1}</span>
+                {pickedWords[i] ?? '····'}
+              </button>
+            ))}
+          </div>
+          <div className="chip-pool" aria-label="Pilihan kata teracak">
+            {chipOrder.map((idx) => (
+              <button
+                key={idx}
+                type="button"
+                className={picked.includes(idx) ? 'word-chip picked' : 'word-chip'}
+                aria-pressed={picked.includes(idx)}
+                onClick={() => toggleChip(idx)}
+              >
+                {mnemonicWords[idx]}
+              </button>
+            ))}
+          </div>
+          {orderCorrect ? (
+            <p className="ok-text">Urutan benar. Catatan frasamu terverifikasi.</p>
+          ) : orderDone ? (
+            <p className="error">
+              Urutannya belum sama dengan frasa yang ditampilkan. Periksa catatanmu,
+              lalu ketuk kata yang keliru untuk membatalkan, atau ulangi dari awal.
+            </p>
+          ) : picked.length > prefixOk ? (
+            <p className="warn-text">
+              Kata ke-{prefixOk + 1} sepertinya belum tepat. Cek lagi catatanmu,
+              atau ketuk kata itu untuk membatalkannya.
+            </p>
+          ) : picked.length > 0 ? (
+            <p className="muted small-text">
+              {picked.length} dari {mnemonicWords.length} kata terurut. Lanjutkan.
+            </p>
+          ) : null}
+          <div className="btn-row">
+            <button type="button" className="btn ghost" disabled={picked.length === 0}
+              onClick={() => setPicked((prev) => prev.slice(0, -1))}>
+              Hapus Terakhir
+            </button>
+            <button type="button" className="btn ghost" disabled={picked.length === 0}
+              onClick={() => setPicked([])}>
+              Ulangi
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn primary block"
+            disabled={!orderCorrect}
+            onClick={finishCreate}
           >
             Lanjut ke Wallet
+          </button>
+          <button type="button" className="btn ghost block"
+            onClick={() => { setPicked([]); setStep('mnemonic'); }}>
+            Lihat Lagi Frasanya
           </button>
         </div>
       )}
 
       {step === 'import' && (
-        <div className="card">
+        <div className="card page-enter">
           <h2>Impor Frasa Pemulihan</h2>
           <Warning>
             Hanya impor frasa milikmu sendiri di perangkat ini. Jangan pernah
             memasukkan frasa pemulihan ke situs web atau aplikasi lain yang tidak
             kamu percaya.
           </Warning>
-          <label className="field">
-            <span>Frasa pemulihan (12 atau 24 kata)</span>
-            <textarea rows={4} autoCapitalize="none" autoCorrect="off" spellCheck={false}
-              value={mnemonicInput} onChange={(e) => setMnemonicInput(e.target.value)}
-              placeholder="kata1 kata2 kata3 …" />
-          </label>
+          <span className="field-label">Jumlah kata frasa dari dompet lamamu</span>
+          <div className="segmented" role="group" aria-label="Jumlah kata impor">
+            {([12, 24] as const).map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={importCount === n ? 'seg active' : 'seg'}
+                aria-pressed={importCount === n}
+                onClick={() => setImportWordCount(n)}
+              >
+                {n} kata
+              </button>
+            ))}
+          </div>
+          <p className="muted small-text">
+            Ketuk slot, ketik beberapa huruf awal, lalu ketuk kata yang disarankan.
+            Tidak perlu mengetik kata secara penuh. {filledSlots}/{importCount} kata terisi.
+          </p>
+          <div className="slot-grid">
+            {slots.map((word, i) => (
+              <label
+                key={i}
+                className={
+                  'slot-field' +
+                  (word && !isKnownWord(word) ? ' invalid' : '') +
+                  (word && isKnownWord(word) ? ' valid' : '')
+                }
+              >
+                <span>{i + 1}</span>
+                <input
+                  ref={(el) => { slotRefs.current[i] = el; }}
+                  value={word}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={`kata ${i + 1}`}
+                  aria-label={`Kata ke-${i + 1}`}
+                  onFocus={() => setActiveSlot(i)}
+                  onChange={(e) => onSlotChange(i, e.target.value)}
+                />
+              </label>
+            ))}
+          </div>
+          {suggestions.length > 0 ? (
+            <div className="suggest-row" aria-label="Saran kata">
+              {suggestions.map((w) => (
+                <button key={w} type="button" className="word-chip suggest"
+                  onClick={() => pickSuggestion(w)}>
+                  {w}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {unknownSlots.length > 0 ? (
+            <p className="error">
+              Kata nomor {unknownSlots.map((i) => i + 1).join(', ')} tidak dikenal
+              dalam daftar kata frasa pemulihan. Periksa ejaannya atau ketuk saran
+              kata yang muncul.
+            </p>
+          ) : null}
+          {!showPaste ? (
+            <button type="button" className="btn ghost block"
+              onClick={() => setShowPaste(true)}>
+              Tempel Frasa Utuh
+            </button>
+          ) : (
+            <div className="paste-box">
+              <p className="warn-text">
+                Hati-hati: frasa di clipboard bisa dibaca aplikasi lain. Setelah
+                impor berhasil, kosongkan clipboard-mu.
+              </p>
+              <label className="field">
+                <span>Tempel frasa 12 atau 24 kata, otomatis terpecah ke slot</span>
+                <textarea rows={3} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                  value={pasteText} onChange={(e) => setPasteText(e.target.value)}
+                  placeholder="kata1 kata2 kata3 …" />
+              </label>
+              <div className="btn-row">
+                <button type="button" className="btn primary" disabled={!pasteText.trim()}
+                  onClick={applyPaste}>
+                  Isi ke Slot
+                </button>
+                <button type="button" className="btn ghost"
+                  onClick={() => { setPasteText(''); setShowPaste(false); }}>
+                  Batal
+                </button>
+              </div>
+            </div>
+          )}
           <label className="field">
             <span>Kata sandi vault baru (minimal 8 karakter)</span>
             <input type="password" autoComplete="new-password" value={password}
@@ -869,7 +1176,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
           {passwordError ? <p className="error">{passwordError}</p> : null}
           {error ? <p className="error">{error}</p> : null}
           <button type="button" className="btn primary block"
-            disabled={busy || !passwordValid || !mnemonicInput.trim()}
+            disabled={busy || !importReady}
             onClick={() => void importWallet()}>
             {busy ? 'Mengimpor…' : 'Impor Wallet'}
           </button>
@@ -964,13 +1271,20 @@ function Unlock({ notice, onDone }: { notice: string; onDone: (addrs: Address[])
 
 function AssetRow({
   asset,
+  index = 0,
+  loading = false,
   onTap,
 }: {
   asset: PortfolioAsset;
+  index?: number;
+  loading?: boolean;
   onTap: (asset: PortfolioAsset) => void;
 }) {
   return (
-    <button type="button" className="asset-card" onClick={() => onTap(asset)}
+    <button type="button"
+      className={loading ? 'asset-card loading' : 'asset-card'}
+      style={{ animationDelay: `${Math.min(index, 12) * 55}ms` }}
+      onClick={() => onTap(asset)}
       aria-label={`${asset.symbol} ${asset.name}, ketuk untuk QR terima dan kirim`}>
       <AssetLogo asset={asset} />
       <span className="asset-card-main">
@@ -1179,26 +1493,27 @@ function Dashboard({
         Aplikasi ini belum diaudit keamanan secara independen.
       </Warning>
 
-      <div className="card">
-        <h2>Aset</h2>
-        {portfolio && portfolio.assets.length > 0 ? (
-          <div className="asset-list">
-            {portfolio.assets.map((a) => (
-              <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
-            ))}
-          </div>
-        ) : (
+      <h2 className="section-head">Aset</h2>
+      {portfolio && portfolio.assets.length > 0 ? (
+        <div className="asset-list">
+          {portfolio.assets.map((a, i) => (
+            <AssetRow key={String(a.id)} asset={a} index={i}
+              loading={portfolioBusy} onTap={onTapAsset} />
+          ))}
+        </div>
+      ) : (
+        <div className="card">
           <p className="muted">
             {portfolioBusy
               ? 'Memuat aset…'
               : 'Belum ada data aset. Tekan Refresh Portofolio untuk membaca saldo on-chain.'}
           </p>
-        )}
-        <p className="muted small-text">
-          Ketuk aset untuk QR terima, alamat, dan tombol Kirim. Saldo “—” berarti
-          nilai belum berhasil dibaca, bukan nol.
-        </p>
-      </div>
+        </div>
+      )}
+      <p className="muted small-text asset-note">
+        Ketuk aset untuk QR terima, alamat, dan tombol Kirim. Saldo “—” berarti
+        nilai belum berhasil dibaca, bukan nol.
+      </p>
 
       <div className="card">
         <h2>Riwayat Terakhir</h2>
@@ -1277,16 +1592,17 @@ function Assets({
 }) {
   return (
     <>
-      <div className="card">
-        <h2>Aset &amp; Saldo</h2>
-        {portfolioError ? <p className="error">{portfolioError}</p> : null}
-        {portfolio && portfolio.assets.length > 0 ? (
-          <div className="asset-list">
-            {portfolio.assets.map((a) => (
-              <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
-            ))}
-          </div>
-        ) : (
+      <h2 className="section-head">Aset &amp; Saldo</h2>
+      {portfolioError ? <p className="error">{portfolioError}</p> : null}
+      {portfolio && portfolio.assets.length > 0 ? (
+        <div className="asset-list">
+          {portfolio.assets.map((a, i) => (
+            <AssetRow key={String(a.id)} asset={a} index={i}
+              loading={portfolioBusy} onTap={onTapAsset} />
+          ))}
+        </div>
+      ) : (
+        <div className="card">
           <>
             <p className="muted">
               {portfolioBusy
@@ -1311,17 +1627,17 @@ function Assets({
                 ))
               : null}
           </>
-        )}
-        <button type="button" className="btn ghost block" disabled={portfolioBusy}
-          onClick={onRefreshPortfolio}>
-          <Icon d={ICONS.refresh} />
-          {portfolioBusy ? 'Memuat ulang…' : 'Refresh Saldo'}
-        </button>
-        <p className="muted small-text">
-          Ketuk aset untuk detail, QR terima, dan Kirim. Pastikan jaringan pengirim
-          sama dengan jaringan alamat terima sebelum menerima aset.
-        </p>
-      </div>
+        </div>
+      )}
+      <button type="button" className="btn ghost block" disabled={portfolioBusy}
+        onClick={onRefreshPortfolio}>
+        <Icon d={ICONS.refresh} />
+        {portfolioBusy ? 'Memuat ulang…' : 'Refresh Saldo'}
+      </button>
+      <p className="muted small-text asset-note">
+        Ketuk aset untuk detail, QR terima, dan Kirim. Pastikan jaringan pengirim
+        sama dengan jaringan alamat terima sebelum menerima aset.
+      </p>
       <CustomTokens onSendToken={onSendToken} onChanged={onRefreshPortfolio} />
     </>
   );

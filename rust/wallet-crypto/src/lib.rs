@@ -82,12 +82,12 @@ pub fn validate_mnemonic(input: &str) -> WalletResult<Zeroizing<String>> {
     let count = normalized.split_whitespace().count();
     if !matches!(count, 12 | 15 | 18 | 21 | 24) {
         return Err(WalletError::InvalidMnemonic(format!(
-            "jumlah kata {count} tidak didukung (12/15/18/21/24)"
+            "frasa berisi {count} kata; yang didukung 12 atau 24 kata"
         )));
     }
     Mnemonic::parse_in_normalized(Language::English, &normalized).map_err(|_| {
         WalletError::InvalidMnemonic(
-            "kata tidak dikenal atau checksum salah; periksa urutan dan ejaan kata".into(),
+            "ada kata yang salah eja atau urutannya keliru; periksa lagi catatanmu".into(),
         )
     })?;
     Ok(Zeroizing::new(normalized))
@@ -97,7 +97,7 @@ pub fn validate_mnemonic(input: &str) -> WalletResult<Zeroizing<String>> {
 /// belum didukung Phase 1 dan tidak diklaim ada).
 pub fn mnemonic_to_seed(mnemonic: &str) -> WalletResult<Zeroizing<[u8; 64]>> {
     let parsed = Mnemonic::parse_in_normalized(Language::English, mnemonic)
-        .map_err(|_| WalletError::InvalidMnemonic("checksum salah".into()))?;
+        .map_err(|_| WalletError::InvalidMnemonic("urutan kata tidak cocok; periksa lagi catatanmu".into()))?;
     Ok(Zeroizing::new(parsed.to_seed("")))
 }
 

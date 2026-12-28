@@ -1,6 +1,6 @@
 # Roadmap & Status Phase
 
-Status per v1.1.1. "Berfungsi" berarti kode nyata terhubung dan
+Status per v1.2.0. "Berfungsi" berarti kode nyata terhubung dan
 teruji unit/build; bukti perangkat POCO M6 dicatat terpisah dan
 tidak diklaim sebelum Astr menguji.
 
@@ -58,9 +58,28 @@ Belum terbukti di POCO M6 untuk v1.1.1: chart/glass visual,
 crosshair sentuh, TRC-20 saat TronGrid 429, Signing Guard ke dApp
 nyata, Pusat Keamanan.
 
-## Di luar scope v1.1.1
+## v1.2.0 (2026-12-29) — Gasless Pimlico
 
-- Hardware wallet, multisig, account abstraction.
+Selesai di kode + unit test: kirim USDT gasless BSC/Ethereum/
+Polygon via Pimlico ERC-20 Paymaster (EntryPoint 0.8, EIP-7702
+Simple7702Account), quote ongkos USDT + total potong + sisa,
+quote 10 menit dengan batas ongkos yang disetujui, API key
+Pimlico lokal (tidak ditampilkan lagi/tidak ikut backup),
+pengakuan delegasi eksplisit + password, Signing Guard untuk
+delegasi/paymaster asing, approval persis ongkos tercatat di
+Approval Manager, status + pencabutan delegasi di Pengaturan,
+error spesifik (401 API key, 403 plan mainnet, 429, 5xx).
+Markup Pimlico 10%; mainnet butuh pay-as-you-go berkartu, plan
+gratis hanya testnet. Probe endpoint tanpa key: HTTP 401.
+
+Belum terbukti: transaksi gasless live mainnet dan seluruh alur
+di POCO M6 (butuh API key + plan mainnet Astr, lalu uji kirim
+0,01 USDT). Account abstraction umum di luar gasless USDT ini
+tetap di luar scope.
+
+## Di luar scope v1.2.0
+
+- Hardware wallet, multisig, account abstraction umum (selain gasless USDT Pimlico v1.2.0).
 - NFT, staking, bridge.
 - Verifikasi source contract via explorer API key, holder indexer,
   simulasi honeypot penuh.

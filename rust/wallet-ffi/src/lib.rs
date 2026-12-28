@@ -10,6 +10,7 @@
 mod backup_wc;
 mod chain_tokens;
 mod features;
+mod gasless;
 mod mcp_exec;
 mod net;
 mod ops;
@@ -226,6 +227,19 @@ impl App {
     pub fn trongrid_api_key(&self) -> String {
         self.storage
             .get_setting("trongrid_api_key")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    /// API key Pimlico lokal pengguna (kosong bila belum diatur).
+    /// Hanya dikirim ke api.pimlico.io, tidak pernah di-log,
+    /// tidak ditampilkan lagi, dan TIDAK ikut backup.
+    pub fn pimlico_api_key(&self) -> String {
+        self.storage
+            .get_setting("pimlico_api_key")
             .ok()
             .flatten()
             .unwrap_or_default()
@@ -578,6 +592,7 @@ impl App {
             "background_service_enabled": self.bool_setting("background_service_enabled", false),
             "testnets_enabled": self.testnets_enabled(),
             "trongrid_api_key_configured": !self.trongrid_api_key().is_empty(),
+            "pimlico_api_key_configured": !self.pimlico_api_key().is_empty(),
             "unusual_activity": self.unusual_activity_json(),
         }))
     }
@@ -603,6 +618,8 @@ impl App {
             // API key TronGrid lokal; kosong bila belum diatur.
             // Tidak ikut backup (lihat backup_wc).
             "trongrid_api_key": self.trongrid_api_key(),
+            // API key Pimlico tidak pernah ditampilkan lagi; status saja.
+            "pimlico_api_key_configured": !self.pimlico_api_key().is_empty(),
             "approval_count": security["approval_count"].clone(),
             "biometric_enabled": security["biometric_enabled"].clone(),
             "unusual_activity": self.unusual_activity_json(),
@@ -828,6 +845,12 @@ impl App {
             "set_wc_project_id" => self.cmd_set_wc_project_id(payload),
             // ---- v1.1.1 ----
             "set_trongrid_api_key" => self.cmd_set_trongrid_api_key(payload),
+            // ---- v1.2.0 gasless Pimlico ----
+            "set_pimlico_api_key" => self.cmd_set_pimlico_api_key(payload),
+            "gasless_status" => gasless::gasless_status(self),
+            "gasless_preview" => gasless::gasless_preview(self, payload),
+            "gasless_execute" => gasless::gasless_execute(self, payload),
+            "gasless_revoke_delegation" => gasless::gasless_revoke_delegation(self, payload),
             "analyze_signing" => backup_wc::analyze_signing(self, payload),
             "record_wc_approval" => backup_wc::record_wc_approval(self, payload),
             "observe_balance" => self.cmd_observe_balance(payload),
@@ -1022,6 +1045,29 @@ impl App {
         }
         self.storage.set_setting("trongrid_api_key", api_key)?;
         Ok(json!({ "trongrid_api_key": api_key, "configured": true }))
+    }
+
+    fn cmd_set_pimlico_api_key(&self, payload: &Value) -> WalletResult<Value> {
+        self.session_seed()?; // wajib unlocked
+        let api_key = require_str(payload, "api_key")?.trim();
+        if api_key.is_empty() {
+            self.storage.set_setting("pimlico_api_key", "")?;
+            return Ok(json!({ "configured": false }));
+        }
+        if api_key.len() < 8
+            || api_key.len() > 256
+            || !api_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(WalletError::InvalidInput(
+                "API key Pimlico tidak wajar: 8-256 karakter huruf/angka/-/_/. tanpa spasi"
+                    .into(),
+            ));
+        }
+        self.storage.set_setting("pimlico_api_key", api_key)?;
+        // Key tidak pernah dikembalikan/ditampilkan lagi.
+        Ok(json!({ "configured": true }))
     }
 
     /// Observasi saldo dari polling notifikasi/frontend. Tanpa unlock

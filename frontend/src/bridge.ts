@@ -86,6 +86,7 @@ export interface SecurityChecklist {
   background_service_enabled: boolean;
   testnets_enabled: boolean;
   trongrid_api_key_configured: boolean;
+  pimlico_api_key_configured?: boolean;
   unusual_activity: UnusualActivity | null;
 }
 
@@ -101,6 +102,8 @@ export interface WalletSettings {
   // v1.1.1
   /** API key TronGrid lokal; string kosong bila belum diatur. Tidak ikut backup. */
   trongrid_api_key: string;
+  /** Status saja; API key Pimlico tidak pernah ditampilkan lagi. */
+  pimlico_api_key_configured?: boolean;
   approval_count?: number;
   biometric_enabled?: boolean | null;
   unusual_activity?: UnusualActivity | null;
@@ -246,6 +249,43 @@ export interface SendResult {
   tx_hash: string;
   explorer_url: string;
   status: string;
+  gasless?: boolean;
+  user_op_hash?: string;
+  fee_display?: string;
+  fee_raw?: string;
+}
+
+export interface GaslessPreview extends SendPreview {
+  gasless: true;
+  fee_raw: string;
+  fee_display_raw: string;
+  total_raw: string;
+  balance_raw: string;
+  balance_display: string;
+  remaining_display: string;
+  quote_expires_in_seconds: number;
+  needs_delegation: boolean;
+  delegation_implementation: string;
+  paymaster: string;
+  entry_point: string;
+}
+
+export interface GaslessChainStatus {
+  network_id: string;
+  network_name: string;
+  chain_id: number;
+  token: string;
+  delegation: 'none' | 'known' | 'unknown' | 'error';
+  delegation_detail: string | null;
+}
+
+export interface GaslessStatus {
+  configured: boolean;
+  address: string;
+  implementation: string;
+  entry_point: string;
+  paymaster: string;
+  chains: GaslessChainStatus[];
 }
 
 export interface HistoryTx {
@@ -680,6 +720,30 @@ export const bridge = {
     command<{ unusual_activity: null }>('dismiss_unusual_activity'),
   setBiometricEnabled: (enabled: boolean) =>
     command<Record<string, never>>('set_biometric_enabled', { enabled }),
+
+  // --- v1.2.0: gasless Pimlico (key tidak pernah dikembalikan) ---
+  setPimlicoApiKey: (apiKey: string) =>
+    command<{ configured: boolean }>('set_pimlico_api_key', { api_key: apiKey }),
+  gaslessStatus: () => command<GaslessStatus>('gasless_status'),
+  gaslessPreview: (args: {
+    network_id: string;
+    contract_address: string | null;
+    to: string;
+    amount: string;
+  }) => command<GaslessPreview>('gasless_preview', { ...args }),
+  gaslessExecute: (args: {
+    network_id: string;
+    contract_address: string | null;
+    to: string;
+    amount: string;
+    password: string;
+    approved_max_fee_raw?: string;
+    delegation_acknowledged?: boolean;
+  }) => command<SendResult>('gasless_execute', { ...args }),
+  gaslessRevokeDelegation: (networkId: string, password: string) =>
+    command<SendResult & { network_id: string }>('gasless_revoke_delegation', {
+      network_id: networkId, password,
+    }),
 
   // --- Method plugin tambahan (Kotlin), fallback jujur di browser ---
 

@@ -31,7 +31,7 @@ pub(crate) fn format_wei_as_native(wei: U256, decimals: u8) -> String {
 
 /// Peringatan address poisoning: alamat tujuan mirip (awal+akhir sama)
 /// dengan alamat yang dikenal tapi tidak identik.
-fn poisoning_warnings(app: &App, seed: &[u8; 64], to: &str) -> Vec<String> {
+pub(crate) fn poisoning_warnings(app: &App, seed: &[u8; 64], to: &str) -> Vec<String> {
     let mut known: Vec<String> = app
         .addresses_for_seed(seed)
         .map(|list| list.into_iter().map(|a| a.address).collect())

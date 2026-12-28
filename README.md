@@ -37,6 +37,38 @@ Cloudflare Workers untuk Muse AI.
   tools read-only + draft transaksi. AI tidak bisa signing, mengirim,
   atau mengakses private key/mnemonic.
 
+## v1.2.0 — Gasless Pimlico (2026-12-29)
+
+- Kirim USDT tanpa koin native di BNB Smart Chain, Ethereum, dan
+  Polygon lewat Pimlico ERC-20 Paymaster: Pimlico membayar gas
+  native, ongkos dipotong langsung dari USDT yang sama dalam satu
+  UserOperation ERC-4337 EntryPoint 0.8. Aplikasi tidak menalangi
+  gas dan tidak ada deposit gas dari kami. Markup Pimlico 10%
+  (pay-as-you-go) tercermin di quote; quote berlaku 10 menit,
+  ongkos maksimum + total potong + sisa ditampilkan sebelum
+  konfirmasi, dan eksekusi membatalkan diri bila ongkos naik
+  melewati maksimum yang disetujui. Saldo harus cukup untuk jumlah
+  kirim + ongkos (jangan kirim seluruh saldo).
+- API key Pimlico milik pengguna diisi di Pengaturan (input
+  password, tidak ditampilkan lagi, tidak di-log, tidak ikut
+  backup, hanya dikirim ke api.pimlico.io). Tanpa API key gasless
+  nonaktif dengan penjelasan; kirim biasa tetap jalan. Plan gratis
+  Pimlico hanya testnet dan tidak mencakup ERC-20 Paymaster;
+  mainnet membutuhkan pay-as-you-go dengan kartu terdaftar di
+  dashboard.pimlico.io (tanpa biaya bulanan).
+- Akun EOA didelegasikan EIP-7702 ke Simple7702Account
+  `0xe6Cae83BdE06E4c305530e199D7217f42808555B` (alamat/saldo tetap)
+  hanya setelah penjelasan + pengakuan eksplisit + password.
+  Signing Guard memblokir delegasi asing dan paymaster asing.
+  Approval ke paymaster persis ongkos maksimum quote (tidak
+  unlimited) dan tercatat di Approval Manager. Status delegasi per
+  jaringan dan pencabutan delegasi (butuh sedikit koin native)
+  tersedia di Pengaturan.
+- Belum terbukti live: belum ada transaksi gasless mainnet yang
+  berhasil dari aplikasi ini (butuh API key + plan mainnet
+  pengguna dan uji POCO M6). Probe endpoint tanpa API key
+  mengembalikan HTTP 401 sesuai harapan.
+
 ## v1.1.1 (backend, 2026-12-29)
 
 - Signing Guard anti-drain untuk WalletConnect: decode

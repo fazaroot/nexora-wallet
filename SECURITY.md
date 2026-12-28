@@ -102,3 +102,36 @@ private key, password, atau token asli.
   jangan berinteraksi dengan pengirimnya atau menyalin alamat dari
   riwayat masuk (address poisoning). Saldo keluar besar yang tidak
   dimulai dari aplikasi dicatat untuk banner peringatan.
+
+## v1.2.0 — Gasless Pimlico & delegasi EIP-7702
+
+- API key Pimlico disimpan lokal sebagai setting, hanya dikirim ke
+  api.pimlico.io, tidak di-log, tidak ditampilkan lagi setelah
+  disimpan, dan tidak pernah masuk file backup. Siapa pun yang
+  memegang API key bisa memakai kuota/plan Pimlico-mu; jaga seperti
+  password dan cabut/regenerasi di dashboard Pimlico bila bocor.
+- Delegasi EIP-7702 mengubah akun EOA menjadi smart account
+  Simple7702Account (`0xe6Cae83BdE06E4c305530e199D7217f42808555B`)
+  sampai dicabut. Alamat dan aset tetap sama, tetapi kode kontrak
+  itu kini mengatur validasi UserOperation akunmu. Aplikasi hanya
+  mendelegasikan ke alamat itu setelah pengakuan eksplisit +
+  password, dan memblokir gasless bila terdeteksi delegasi ke
+  alamat asing. Jangan pernah menyetujui delegasi EIP-7702 ke
+  alamat lain dari situs/aplikasi mana pun — delegasi jahat adalah
+  pola drain baru. Pencabutan delegasi tersedia di Pengaturan dan
+  membutuhkan sedikit koin native untuk gas.
+- Approval USDT ke ERC-20 Paymaster Pimlico
+  (`0x888888888888Ec68A58AB8094Cc1AD20Ba3D2402`) diberikan persis
+  sebesar ongkos maksimum quote, tidak pernah unlimited, dan
+  tercatat di Approval Manager. Sisa allowance setelah transaksi
+  bisa dicabut dari Approval Manager (butuh koin native).
+- Pimlico sebagai bundler/paymaster dapat melihat alamat, tujuan,
+  dan jumlah UserOperation, serta bisa menolak/menunda transaksi;
+  ia tidak bisa mengubah isi yang sudah ditandatangani atau
+  mengambil aset di luar ongkos quote. Private key/frasa tetap
+  lokal dan signing tetap lokal setelah password.
+- Model biaya: markup Pimlico 10% di quote, tanpa deposit gas dari
+  aplikasi. Mainnet membutuhkan plan pay-as-you-go Pimlico (kartu
+  terdaftar); plan gratis hanya testnet. Belum ada audit keamanan
+  independen dan gasless belum terbukti transaksi live di POCO M6;
+  uji pertama gunakan jumlah sangat kecil (mis. 0,01 USDT).

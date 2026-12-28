@@ -7,6 +7,8 @@ import {
   type AiDraft,
   type BiometricStatus,
   type CustomToken,
+  type GaslessPreview,
+  type GaslessStatus,
   type HistoryTx,
   type InspectResult,
   type McpLogEntry,
@@ -59,7 +61,7 @@ type Phase = 'loading' | 'browser' | 'error' | 'onboarding' | 'unlock' | 'main';
 type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'confirm' | 'import';
 type Page = 'dashboard' | 'assets' | 'send' | 'swap' | 'ai' | 'settings' | 'history';
 
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2.0';
 
 
 const AUTO_LOCK_OPTIONS = [
@@ -2302,7 +2304,10 @@ function SendPage({
   );
   const [to, setTo] = useState(prefill?.to ?? '');
   const [amount, setAmount] = useState(prefill?.amount ?? '');
-  const [preview, setPreview] = useState<SendPreview | null>(null);
+  const [preview, setPreview] = useState<SendPreview | GaslessPreview | null>(null);
+  const [sendMode, setSendMode] = useState<'normal' | 'gasless'>('normal');
+  const [gaslessStatus, setGaslessStatus] = useState<GaslessStatus | null>(null);
+  const [delegationAck, setDelegationAck] = useState(false);
   const [password, setPassword] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [guardAcks, setGuardAcks] = useState<Record<string, boolean>>({});
@@ -2321,6 +2326,12 @@ function SendPage({
   const [contactSaved, setContactSaved] = useState('');
 
   useEffect(() => {
+    bridge.gaslessStatus()
+      .then((res) => setGaslessStatus(res))
+      .catch(() => setGaslessStatus(null));
+  }, []);
+
+  useEffect(() => {
     bridge.listContacts()
       .then((res) => setContacts(res.contacts))
       .catch(() => setContacts([]));
@@ -2335,6 +2346,14 @@ function SendPage({
   }, [portfolio]);
 
   const selected = allOptions.find((o) => o.key === selectedKey) ?? null;
+  const gaslessEligible = !!selected &&
+    selected.symbol.toUpperCase() === 'USDT' &&
+    !!USDT_CONTRACT[selected.network_id] &&
+    selected.contract_address?.toLowerCase() === USDT_CONTRACT[selected.network_id].toLowerCase();
+  const effectiveSendMode = gaslessEligible ? sendMode : 'normal';
+  const gaslessPreview = preview && 'gasless' in preview && preview.gasless
+    ? preview as GaslessPreview
+    : null;
   const amountValid = /^\d+(\.\d+)?$/.test(amount.trim()) && Number(amount) > 0;
 
   const invalidate = () => {
@@ -2343,6 +2362,7 @@ function SendPage({
     setGuardAcks({});
     setResult(null);
     setPoisonAck(false);
+    setDelegationAck(false);
   };
 
   // Signing Guard kirim: guard backend di pratinjau bila ada; fallback lokal
@@ -2478,12 +2498,15 @@ function SendPage({
     }
     setBusy('preview');
     try {
-      const res = await bridge.sendPreview({
+      const args = {
         network_id: selected.network_id,
         contract_address: selected.contract_address,
         to: to.trim(),
         amount: amount.trim(),
-      });
+      };
+      const res = effectiveSendMode === 'gasless'
+        ? await bridge.gaslessPreview(args)
+        : await bridge.sendPreview(args);
       setPreview(res);
       setConfirmed(false);
     } catch (e) {
@@ -2498,13 +2521,20 @@ function SendPage({
     if (!selected || !preview) return;
     setBusy('execute'); setError('');
     try {
-      const res = await bridge.sendExecute({
+      const args = {
         network_id: selected.network_id,
         contract_address: selected.contract_address,
         to: to.trim(),
         amount: amount.trim(),
         password,
-      });
+      };
+      const res = gaslessPreview
+        ? await bridge.gaslessExecute({
+            ...args,
+            approved_max_fee_raw: gaslessPreview.fee_raw,
+            delegation_acknowledged: delegationAck,
+          })
+        : await bridge.sendExecute(args);
       setResult(res);
       setPassword('');
       setConfirmed(false);
@@ -2586,6 +2616,42 @@ function SendPage({
                 ? ` Contract: ${selected.contract_address}`
                 : ' Aset native jaringan ini.'}
             </p>
+          ) : null}
+          {gaslessEligible ? (
+            <div className="inspect-box">
+              <h3 className="subhead">Cara Bayar Gas</h3>
+              <label className="check-row">
+                <input type="radio" name="send-mode" checked={sendMode === 'normal'}
+                  onChange={() => { setSendMode('normal'); invalidate(); }} />
+                <span>
+                  Kirim biasa — gas dibayar koin native jaringan ini
+                  ({selected.network_id === 'bnb' ? 'BNB' : selected.network_id === 'polygon' ? 'POL' : 'ETH'}).
+                </span>
+              </label>
+              <label className="check-row">
+                <input type="radio" name="send-mode" checked={sendMode === 'gasless'}
+                  disabled={!gaslessStatus?.configured}
+                  onChange={() => { setSendMode('gasless'); invalidate(); }} />
+                <span>
+                  Gasless Pimlico — tanpa koin native; ongkos gas dipotong langsung
+                  dari USDT yang sama (termasuk markup Pimlico 10%). Saldo harus cukup
+                  untuk jumlah kirim + ongkos, jadi jangan kirim seluruh saldo.
+                </span>
+              </label>
+              {!gaslessStatus?.configured ? (
+                <p className="warn-text">
+                  Gasless belum aktif: isi API key Pimlico di Pengaturan (bagian
+                  Gasless Pimlico) terlebih dahulu. Kirim biasa tetap bisa bila kamu
+                  punya koin native untuk gas.
+                </p>
+              ) : (
+                <p className="muted small-text">
+                  Quote ongkos USDT ditampilkan di pratinjau dan berlaku 10 menit.
+                  Bila ongkos naik melewati maksimum yang kamu setujui, transaksi
+                  dibatalkan dan kamu diminta pratinjau ulang.
+                </p>
+              )}
+            </div>
           ) : null}
           <div className="btn-row">
             <button type="button" className="btn ghost" disabled={!!busy}
@@ -2736,6 +2802,52 @@ function SendPage({
           <KvRow label="Jumlah">{preview.amount_display} {preview.symbol}</KvRow>
           <KvRow label="Biaya jaringan (fee)">{preview.fee_display}</KvRow>
           <KvRow label="Total">{preview.total_display}</KvRow>
+          {gaslessPreview ? (
+            <>
+              <KvRow label="Saldo USDT">{gaslessPreview.balance_display} USDT</KvRow>
+              <KvRow label="Ongkos gas maks">{gaslessPreview.fee_display_raw} USDT</KvRow>
+              <KvRow label="Total potong maks">
+                {gaslessPreview.amount_display} + {gaslessPreview.fee_display_raw} USDT
+              </KvRow>
+              <KvRow label="Sisa setelah potong maks">{gaslessPreview.remaining_display} USDT</KvRow>
+              <KvRow label="Paymaster Pimlico">
+                <span className="mono break">{gaslessPreview.paymaster}</span>
+              </KvRow>
+              <p className="muted small-text">
+                Quote berlaku 10 menit. Biaya aktual bisa lebih kecil dari maksimum;
+                approval ke paymaster hanya persis ongkos maksimum ini, tidak unlimited,
+                dan tercatat di Approval Manager.
+              </p>
+              {gaslessPreview.needs_delegation ? (
+                <div className="warn-box" role="alert">
+                  <div>
+                    <p>
+                      <strong>Delegasi EIP-7702 pertama.</strong> Alamat dan saldo USDT-mu
+                      tetap sama, tetapi akunmu akan didelegasikan ke kontrak smart
+                      account Simple7702Account agar Pimlico bisa membayar gas:
+                    </p>
+                    <p className="mono break small-text">
+                      {gaslessPreview.delegation_implementation}
+                    </p>
+                    <p>
+                      Delegasi ini menetap sampai kamu mencabutnya di Pengaturan
+                      (mencabut butuh sedikit koin native). Signing Guard hanya
+                      mengizinkan alamat delegasi di atas; jangan pernah menyetujui
+                      delegasi ke alamat lain dari situs/aplikasi mana pun.
+                    </p>
+                    <label className="check-row">
+                      <input type="checkbox" checked={delegationAck}
+                        onChange={(e) => setDelegationAck(e.target.checked)} />
+                      <span>
+                        Saya paham dan menyetujui delegasi EIP-7702 ke
+                        Simple7702Account di atas untuk kiriman gasless ini.
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : null}
           {preview.warnings.map((w, i) => (
             <p className="warn-text" key={i}>{w}</p>
           ))}
@@ -2768,9 +2880,14 @@ function SendPage({
           ) : (
             <button type="button" className="btn primary block big"
               disabled={!!busy || !confirmed || !password ||
+                (!!gaslessPreview?.needs_delegation && !delegationAck) ||
                 (sendAssessment ? !guardAcksSatisfied(sendAssessment, guardAcks) : false)}
               onClick={() => void execute()}>
-              {busy === 'execute' ? 'Mengirim…' : `Kirim ${preview.amount_display} ${preview.symbol}`}
+              {busy === 'execute'
+                ? 'Mengirim…'
+                : gaslessPreview
+                  ? `Kirim Gasless ${preview.amount_display} ${preview.symbol}`
+                  : `Kirim ${preview.amount_display} ${preview.symbol}`}
             </button>
           )}
         </div>
@@ -2781,6 +2898,23 @@ function SendPage({
           <h3 className="subhead ok-text">Transaksi Terkirim</h3>
           <KvRow label="Status">{txStatusLabel(result.status)}</KvRow>
           <KvRow label="Tx hash"><span className="mono break">{result.tx_hash}</span></KvRow>
+          {result.gasless ? (
+            <>
+              {result.fee_display ? <KvRow label="Ongkos gas">{result.fee_display}</KvRow> : null}
+              {result.user_op_hash ? (
+                <KvRow label="UserOperation hash">
+                  <span className="mono break">{result.user_op_hash}</span>
+                </KvRow>
+              ) : null}
+              {result.status === 'pending' ? (
+                <p className="warn-text">
+                  UserOperation sudah diterima Pimlico tetapi belum terkonfirmasi
+                  saat pemeriksaan selesai. Pantau Riwayat/explorer; jangan kirim ulang
+                  sebelum statusnya jelas.
+                </p>
+              ) : null}
+            </>
+          ) : null}
           <div className="btn-row">
             <CopyButton text={result.tx_hash} label="Salin tx hash" />
             {result.explorer_url ? (
@@ -4033,6 +4167,12 @@ function Settings({
   const [trongridDraft, setTrongridDraft] = useState('');
   const [trongridMsg, setTrongridMsg] = useState('');
   const [trongridError, setTrongridError] = useState('');
+  const [pimlicoDraft, setPimlicoDraft] = useState('');
+  const [pimlicoMsg, setPimlicoMsg] = useState('');
+  const [pimlicoError, setPimlicoError] = useState('');
+  const [gaslessStatus, setGaslessStatus] = useState<GaslessStatus | null>(null);
+  const [revokePassword, setRevokePassword] = useState('');
+  const [revokeMsg, setRevokeMsg] = useState('');
 
   useEffect(() => {
     setRpcDrafts({ ...(settings?.rpc_urls ?? {}) });
@@ -4046,6 +4186,19 @@ function Settings({
       .then((s) => { if (alive) setBiometric(s); })
       .catch(() => { if (alive) setBiometric({ available: false, enabled: false }); });
     return () => { alive = false; };
+  }, []);
+
+  const refreshGaslessStatus = async () => {
+    try {
+      setGaslessStatus(await bridge.gaslessStatus());
+    } catch {
+      setGaslessStatus(null);
+    }
+  };
+
+  useEffect(() => {
+    void refreshGaslessStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const saveAutoLock = async (minutes: number) => {
@@ -4154,6 +4307,47 @@ function Settings({
       );
     } catch (e) {
       setTrongridError(errText(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const pimlicoKeySaved = gaslessStatus?.configured ??
+    settings?.pimlico_api_key_configured ?? false;
+
+  const savePimlicoKey = async (apiKey: string) => {
+    setBusy(apiKey ? 'pimlico-save' : 'pimlico-clear');
+    setPimlicoError(''); setPimlicoMsg('');
+    try {
+      await bridge.setPimlicoApiKey(apiKey);
+      setPimlicoDraft('');
+      onSettingsChange({ pimlico_api_key_configured: !!apiKey });
+      await refreshGaslessStatus();
+      setPimlicoMsg(
+        apiKey
+          ? 'API key Pimlico tersimpan lokal. Gasless USDT kini bisa dipilih di Kirim Aset.'
+          : 'API key Pimlico dihapus. Gasless nonaktif; kirim biasa tetap jalan.',
+      );
+    } catch (e) {
+      setPimlicoError(errText(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const revokeDelegation = async (networkId: string, networkName: string) => {
+    setBusy(`revoke-delegation-${networkId}`);
+    setPimlicoError(''); setRevokeMsg('');
+    try {
+      const res = await bridge.gaslessRevokeDelegation(networkId, revokePassword);
+      setRevokePassword('');
+      setRevokeMsg(
+        `Pencabutan delegasi ${networkName} terkirim (tx ${res.tx_hash}). ` +
+        'Tunggu konfirmasi jaringan, lalu periksa status delegasi lagi.',
+      );
+      window.setTimeout(() => void refreshGaslessStatus(), 15000);
+    } catch (e) {
+      setPimlicoError(errText(e));
     } finally {
       setBusy('');
     }
@@ -4349,6 +4543,105 @@ function Settings({
             </button>
           ) : null}
         </div>
+        <h3 className="subhead">Gasless Pimlico (Kirim USDT Tanpa Koin Native)</h3>
+        <div className="status-line">
+          <span className={pimlicoKeySaved ? 'dot ok' : 'dot off'} />
+          <span>
+            {pimlicoKeySaved
+              ? 'API key Pimlico terisi. Gasless USDT aktif di Kirim Aset.'
+              : 'Belum aktif — isi API key Pimlico untuk mengaktifkan gasless USDT.'}
+          </span>
+        </div>
+        <p className="muted small-text">
+          Gasless membuat kamu bisa mengirim USDT di BNB Smart Chain, Ethereum,
+          dan Polygon tanpa BNB/ETH/POL: Pimlico membayar gas native dan memotong
+          ongkosnya langsung dari USDT yang sama (markup Pimlico 10% sudah termasuk
+          di quote). Aplikasi tidak menalangi gas dan tidak ada deposit gas dari kami.
+        </p>
+        <p className="muted small-text">
+          Cara membuat API key: buka{' '}
+          <a className="explorer-link" href="https://dashboard.pimlico.io/"
+            target="_blank" rel="noreferrer">
+            dashboard.pimlico.io <Icon d={ICONS.external} />
+          </a>
+          , buat akun, buat API key, lalu tempel di bawah. Jujur soal plan: plan
+          gratis Pimlico hanya untuk testnet dan tidak mencakup ERC-20 Paymaster;
+          mainnet membutuhkan plan pay-as-you-go dengan kartu terdaftar di dashboard
+          Pimlico (tanpa biaya bulanan, hanya markup 10% per transaksi). Key hanya
+          tersimpan lokal di perangkat ini, tidak ikut backup terenkripsi, tidak
+          pernah ditampilkan kembali, dan hanya dikirim ke Pimlico. Jangan bagikan
+          key ini ke siapa pun.
+        </p>
+        <label className="field">
+          <span>API Key Pimlico</span>
+          <input type="password" autoComplete="off" autoCapitalize="none"
+            autoCorrect="off" spellCheck={false}
+            value={pimlicoDraft}
+            onChange={(e) => setPimlicoDraft(e.target.value)}
+            placeholder={pimlicoKeySaved
+              ? 'Sudah terisi — isi untuk mengganti'
+              : 'Tempel API key dari dashboard.pimlico.io'} />
+        </label>
+        {pimlicoError ? <p className="error">{pimlicoError}</p> : null}
+        {pimlicoMsg ? <p className="ok-text">{pimlicoMsg}</p> : null}
+        <div className="btn-row">
+          <button type="button" className="btn primary"
+            disabled={!!busy || !pimlicoDraft.trim()}
+            onClick={() => void savePimlicoKey(pimlicoDraft.trim())}>
+            {busy === 'pimlico-save' ? 'Menyimpan…' : 'Simpan API Key Pimlico'}
+          </button>
+          {pimlicoKeySaved ? (
+            <button type="button" className="btn danger-ghost" disabled={!!busy}
+              onClick={() => void savePimlicoKey('')}>
+              {busy === 'pimlico-clear' ? 'Menghapus…' : 'Hapus API Key Pimlico'}
+            </button>
+          ) : null}
+        </div>
+
+        <h3 className="subhead">Status Delegasi EIP-7702</h3>
+        <p className="muted small-text">
+          Gasless pertama di tiap jaringan mendelegasikan alamatmu (alamat tetap
+          sama) ke Simple7702Account
+          {gaslessStatus ? <> (<span className="mono break">{gaslessStatus.implementation}</span>)</> : null}.
+          Delegasi asing yang tidak dikenal diblokir Signing Guard. Mencabut
+          delegasi butuh sedikit koin native untuk gas.
+        </p>
+        {gaslessStatus ? (
+          gaslessStatus.chains.map((chain) => (
+            <div key={chain.network_id}>
+              <KvRow label={chain.network_name}>
+                {chain.delegation === 'none'
+                  ? 'Belum terdelegasi'
+                  : chain.delegation === 'known'
+                    ? 'Terdelegasi ke Simple7702Account (dikenal)'
+                    : chain.delegation === 'unknown'
+                      ? `TERDELEGASI KE ALAMAT ASING: ${chain.delegation_detail ?? ''}`
+                      : `Tidak terbaca: ${chain.delegation_detail ?? 'RPC gagal'}`}
+              </KvRow>
+              {chain.delegation === 'known' || chain.delegation === 'unknown' ? (
+                <button type="button" className="btn small danger-ghost"
+                  disabled={!!busy || !revokePassword}
+                  onClick={() => void revokeDelegation(chain.network_id, chain.network_name)}>
+                  {busy === `revoke-delegation-${chain.network_id}`
+                    ? 'Mencabut…'
+                    : `Cabut Delegasi ${chain.network_name}`}
+                </button>
+              ) : null}
+            </div>
+          ))
+        ) : (
+          <p className="muted small-text">Status delegasi belum terbaca dari jaringan.</p>
+        )}
+        <label className="field">
+          <span>Kata sandi vault untuk mencabut delegasi</span>
+          <input type="password" autoComplete="current-password" value={revokePassword}
+            onChange={(e) => setRevokePassword(e.target.value)} />
+        </label>
+        {revokeMsg ? <p className="ok-text">{revokeMsg}</p> : null}
+        <button type="button" className="btn small ghost" disabled={!!busy}
+          onClick={() => void refreshGaslessStatus()}>
+          Periksa Ulang Status Delegasi
+        </button>
       </div>
 
       <ContactsSection />

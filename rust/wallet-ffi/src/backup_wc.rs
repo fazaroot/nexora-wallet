@@ -23,7 +23,7 @@ const BACKUP_VERSION: u64 = 1;
 /// Setting yang TIDAK PERNAH ikut backup, walau suatu hari masuk
 /// daftar izin: API key TronGrid adalah kredensial lokal perangkat;
 /// pengguna memasukkannya lagi di perangkat tujuan.
-const BACKUP_EXCLUDED_SETTING_KEYS: &[&str] = &["trongrid_api_key"];
+const BACKUP_EXCLUDED_SETTING_KEYS: &[&str] = &["trongrid_api_key", "pimlico_api_key"];
 /// Setting non-secret yang ikut backup.
 const BACKUP_SETTING_KEYS: &[&str] = &[
     "relay_url",
@@ -986,15 +986,26 @@ mod tests {
             "cmd": "set_trongrid_api_key", "api_key": "kunci-trongrid-rahasia-123",
         }))
         .unwrap();
+        app.handle_command(&json!({
+            "cmd": "set_pimlico_api_key", "api_key": "kunci-pimlico-rahasia-789",
+        }))
+        .unwrap();
         let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
         assert_eq!(settings["trongrid_api_key"], "kunci-trongrid-rahasia-123");
+        // Pimlico: status saja, nilai key tidak pernah ditampilkan lagi.
+        assert_eq!(settings["pimlico_api_key_configured"], true);
+        assert!(settings.get("pimlico_api_key").is_none());
+        assert!(!settings.to_string().contains("kunci-pimlico-rahasia-789"));
         // Payload backup tidak memuat key maupun nilainya.
         let payload = super::backup_payload(&app).unwrap();
         assert!(payload["settings"].get("trongrid_api_key").is_none());
         assert!(!payload.to_string().contains("kunci-trongrid-rahasia-123"));
+        assert!(payload["settings"].get("pimlico_api_key").is_none());
+        assert!(!payload.to_string().contains("kunci-pimlico-rahasia-789"));
         // Backup lama/asing yang memuat trongrid_api_key tidak dipulihkan.
         let mut crafted = payload.clone();
         crafted["settings"]["trongrid_api_key"] = json!("kunci-dari-backup-456");
+        crafted["settings"]["pimlico_api_key"] = json!("kunci-pimlico-dari-backup");
         let encrypted = wallet_crypto::encrypt_blob(
             &serde_json::to_vec(&crafted).unwrap(),
             "password-backup-9",
@@ -1011,6 +1022,7 @@ mod tests {
             .unwrap();
         let settings = fresh.handle_command(&json!({"cmd": "get_settings"})).unwrap();
         assert_eq!(settings["trongrid_api_key"], "");
+        assert_eq!(settings["pimlico_api_key_configured"], false);
         // Validasi + hapus dengan kosong.
         assert!(app
             .handle_command(&json!({"cmd": "set_trongrid_api_key", "api_key": "ada spasi"}))

@@ -2,6 +2,7 @@
 //! untuk Ethereum, BNB Smart Chain, dan Polygon, plus validasi
 //! checksum EIP-55. Signing/gas/history Phase 2-3.
 
+pub mod aa;
 pub mod abi;
 pub mod eip712;
 pub mod tx;

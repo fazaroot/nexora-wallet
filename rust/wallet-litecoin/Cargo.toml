@@ -1,0 +1,11 @@
+[package]
+name = "wallet-litecoin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alamat Litecoin BIP-84 Native SegWit"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-crypto = { path = "../wallet-crypto" }
+wallet-bitcoin = { path = "../wallet-bitcoin" }

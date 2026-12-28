@@ -1,0 +1,31 @@
+# Rust
+rust/target/
+target/
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/node_modules/
+# Android
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/app/src/main/jniLibs/
+*.keystore
+*.jks
+# Cloudflare
+.wrangler/
+cloudflare/worker/.wrangler/
+cloudflare/worker/node_modules/
+# Secret / data lokal
+.env
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+vault*
+*.hubbackup
+# Misc
+.DS_Store
+*.log

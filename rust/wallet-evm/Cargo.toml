@@ -1,0 +1,14 @@
+[package]
+name = "wallet-evm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alamat EVM (ETH/BSC/Polygon) BIP-44 + EIP-55"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-crypto = { path = "../wallet-crypto" }
+sha3 = "0.10"
+hex.workspace = true
+alloy-primitives = "0.8"
+k256 = { version = "0.13", features = ["ecdsa"] }

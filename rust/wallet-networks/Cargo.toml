@@ -1,0 +1,10 @@
+[package]
+name = "wallet-networks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Registry jaringan dan aset prioritas NEXORA Wallet"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+serde.workspace = true

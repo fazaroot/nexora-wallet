@@ -1,0 +1,12 @@
+[package]
+name = "wallet-solana"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alamat Solana SLIP-0010 ed25519"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-crypto = { path = "../wallet-crypto" }
+ed25519-dalek = "2"
+bs58 = "0.5"

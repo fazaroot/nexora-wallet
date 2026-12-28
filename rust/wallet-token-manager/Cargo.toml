@@ -1,0 +1,12 @@
+[package]
+name = "wallet-token-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Registry custom token + validasi kontrak"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-networks = { path = "../wallet-networks" }
+wallet-evm = { path = "../wallet-evm" }
+serde.workspace = true

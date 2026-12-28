@@ -1,0 +1,67 @@
+# Keamanan NEXORA Wallet
+
+## Prinsip
+
+- **Non-custodial.** Private key dan recovery phrase hanya ada di HP.
+  Tidak ada backend custodial, tidak ada API key AI.
+- **Signing lokal.** Transaksi ditandatangani Rust di perangkat setelah
+  pratinjau + konfirmasi manual + password re-auth. RPC hanya menerima
+  raw transaction bertanda tangan dan query publik.
+- **AI read-only.** Muse via MCP hanya membaca saldo/aset/riwayat/
+  alamat, memeriksa token, menjelaskan transaksi, dan membuat draft.
+  Tools signing/kirim/akses secret tidak ada dan ditolak bila diminta.
+  Draft harus ditinjau dan dikirim manual dari aplikasi.
+- **Token MCP bukan kunci wallet.** Token 256-bit buatan aplikasi,
+  yang disimpan di HP dan relay hanya hash SHA-256. Token bisa
+  dicabut kapan pun. Jangan pernah memakai mnemonic/private key
+  sebagai token.
+
+## Vault
+
+- Mnemonic dienkripsi Argon2id (m=64 MiB, t=3, p=1) + AES-256-GCM,
+  salt dan nonce acak per vault. SQLite hanya menyimpan ciphertext.
+- Password tidak disimpan di mana pun. Lupa password + hilang mnemonic
+  = aset hilang permanen.
+- Sesi seed di memori Rust dan di-zeroize saat lock/auto-lock.
+- Unlock biometrik bersifat opt-in: password dienkripsi kunci
+  AES-256-GCM Android Keystore yang mewajibkan biometrik kuat per
+  pemakaian. Enkripsi software/Keystore tidak menjadikan wallet
+  setara hardware wallet.
+- `FLAG_SECURE` aktif, `allowBackup=false`, mnemonic tanpa tombol copy.
+
+## Ancaman dan batasan yang diketahui
+
+- **Belum ada audit keamanan independen.** Jangan simpan aset bernilai
+  besar. Uji testnet dulu, lalu mainnet jumlah sangat kecil.
+- Perangkat yang sudah dikompromikan (malware/root) bisa mencuri
+  mnemonic saat ditampilkan/diketik. Aplikasi tidak bisa melawan itu.
+- RPC/API publik bisa berbohong soal saldo/riwayat/fee atau offline.
+  RPC URL per jaringan bisa diganti di Settings ke node sendiri.
+  Transaksi yang sudah ditandatangani tidak bisa diubah RPC, tapi
+  RPC bisa menahan broadcast atau memberi fee estimate buruk —
+  selalu periksa pratinjau fee.
+- Inspector token adalah analisis statis (selector bytecode, owner,
+  pair likuiditas) + metadata on-chain. Contract terverifikasi saja
+  bukan jaminan aman. Konsentrasi holder dan honeypot penuh belum
+  diperiksa. Token micin bisa tetap rug/honeypot walau indikator
+  terlihat rendah.
+- Swap memakai router DEX V2 publik. Harga bisa bergerak antara quote
+  dan konfirmasi; slippage dan minimum received adalah perlindungan
+  utama. Approval diberikan sebesar jumlah swap persis, bukan
+  unlimited.
+- Relay MCP: HP konek outbound WSS; Worker menyimpan hash token dan
+  meneruskan JSON-RPC. HP offline/terkunci = error jujur. Siapa pun
+  yang memegang token MCP bisa membaca saldo/alamat/riwayat selama
+  HP online dan wallet terbuka — jaga token seperti password baca,
+  cabut bila bocor.
+- Alamat EVM sama di semua jaringan EVM. Mengirim USDT ke jaringan
+  yang salah bisa menghilangkan aset. Aplikasi memberi peringatan,
+  keputusan akhir di pengguna.
+- Address poisoning: periksa alamat tujuan karakter per karakter,
+  jangan copy dari riwayat transaksi masuk.
+
+## Pelaporan
+
+Ini proyek pribadi. Bila menemukan celah, jangan eksploitasi aset
+orang lain; catat langkah reproduksi tanpa menyertakan mnemonic,
+private key, password, atau token asli.

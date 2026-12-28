@@ -1,0 +1,10 @@
+[package]
+name = "wallet-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Model indikator risiko token/kontrak"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+serde.workspace = true

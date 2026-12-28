@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NEXORA Wallet</string>
+    <string name="title_activity_main">NEXORA Wallet</string>
+    <string name="package_name">com.fazax.nexora.wallet</string>
+    <string name="custom_url_scheme">com.fazax.nexora.wallet</string>
+</resources>

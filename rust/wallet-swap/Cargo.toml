@@ -1,0 +1,11 @@
+[package]
+name = "wallet-swap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Validasi quote swap dan matematika slippage"
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-networks = { path = "../wallet-networks" }
+serde.workspace = true

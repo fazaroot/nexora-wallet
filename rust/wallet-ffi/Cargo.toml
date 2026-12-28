@@ -1,0 +1,31 @@
+[package]
+name = "wallet-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bridge JSON command + JNI NEXORA Wallet"
+
+[lib]
+name = "nexora_wallet"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wallet-core = { path = "../wallet-core" }
+wallet-crypto = { path = "../wallet-crypto" }
+wallet-storage = { path = "../wallet-storage" }
+wallet-networks = { path = "../wallet-networks" }
+wallet-bitcoin = { path = "../wallet-bitcoin" }
+wallet-litecoin = { path = "../wallet-litecoin" }
+wallet-evm = { path = "../wallet-evm" }
+wallet-solana = { path = "../wallet-solana" }
+wallet-tron = { path = "../wallet-tron" }
+wallet-token-manager = { path = "../wallet-token-manager" }
+wallet-security = { path = "../wallet-security" }
+wallet-swap = { path = "../wallet-swap" }
+wallet-mcp = { path = "../wallet-mcp" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+jni = "0.21"
+ureq = { version = "2", features = ["json", "tls"] }
+hex.workspace = true

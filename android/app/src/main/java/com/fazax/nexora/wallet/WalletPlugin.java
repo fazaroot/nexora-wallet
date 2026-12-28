@@ -193,7 +193,7 @@ public class WalletPlugin extends Plugin {
 
     @PluginMethod
     public void scanQr(PluginCall call) {
-        if (hasPermission(Manifest.permission.CAMERA)) {
+        if (hasAndroidPermission(Manifest.permission.CAMERA)) {
             launchQrScanner(call);
         } else {
             requestPermissionForAlias("camera", call, "cameraPermissionCallback");
@@ -203,7 +203,7 @@ public class WalletPlugin extends Plugin {
     @PermissionCallback
     private void cameraPermissionCallback(PluginCall call) {
         if (call == null) return;
-        if (hasPermission(Manifest.permission.CAMERA)) {
+        if (hasAndroidPermission(Manifest.permission.CAMERA)) {
             launchQrScanner(call);
         } else {
             JSObject result = new JSObject();
@@ -244,7 +244,7 @@ public class WalletPlugin extends Plugin {
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
         if (Build.VERSION.SDK_INT < 33
-                || hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+                || hasAndroidPermission(Manifest.permission.POST_NOTIFICATIONS)) {
             JSObject result = new JSObject();
             result.put("granted", true);
             call.resolve(result);
@@ -259,7 +259,7 @@ public class WalletPlugin extends Plugin {
         if (call == null) return;
         JSObject result = new JSObject();
         result.put("granted",
-                hasPermission(Manifest.permission.POST_NOTIFICATIONS));
+                hasAndroidPermission(Manifest.permission.POST_NOTIFICATIONS));
         call.resolve(result);
     }
 
@@ -539,7 +539,7 @@ public class WalletPlugin extends Plugin {
         call.resolve(result);
     }
 
-    private boolean hasPermission(String permission) {
+    private boolean hasAndroidPermission(String permission) {
         return ContextCompat.checkSelfPermission(getContext(), permission)
                 == PackageManager.PERMISSION_GRANTED;
     }

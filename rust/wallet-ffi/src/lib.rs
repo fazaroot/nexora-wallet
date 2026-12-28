@@ -180,6 +180,27 @@ impl App {
         amount: String,
         fee: String,
     ) -> WalletResult<()> {
+        self.record_transaction_detailed(
+            network, tx_hash, direction, amount, fee, "", "", "", "", None,
+        )
+    }
+
+    /// Seperti record_transaction, dengan detail pengirim/penerima +
+    /// jumlah raw untuk filter dust/spam riwayat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_transaction_detailed(
+        &self,
+        network: &str,
+        tx_hash: &str,
+        direction: &str,
+        amount: String,
+        fee: String,
+        from_address: &str,
+        to_address: &str,
+        amount_raw: &str,
+        asset_symbol: &str,
+        asset_decimals: Option<u8>,
+    ) -> WalletResult<()> {
         self.storage.upsert_transaction(&wallet_storage::TransactionRecord {
             id: 0,
             wallet_id: Some(self.session_wallet_id()?),
@@ -190,7 +211,174 @@ impl App {
             fee,
             status: "pending".to_string(),
             created_at: net::now_iso(),
+            from_address: from_address.to_string(),
+            to_address: to_address.to_string(),
+            amount_raw: amount_raw.to_string(),
+            asset_symbol: asset_symbol.to_string(),
+            asset_decimals,
         })
+    }
+
+    /// API key TronGrid lokal pengguna (kosong bila belum diatur).
+    /// Hanya dikirim sebagai header ke base TRON terkonfigurasi /
+    /// api.trongrid.io (lihat net::tron_*), tidak pernah di-log, dan
+    /// TIDAK ikut backup (lihat backup_wc::BACKUP_EXCLUDED_SETTING_KEYS).
+    pub fn trongrid_api_key(&self) -> String {
+        self.storage
+            .get_setting("trongrid_api_key")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn tron_api_key_option(&self) -> Option<String> {
+        let key = self.trongrid_api_key();
+        if key.is_empty() { None } else { Some(key) }
+    }
+
+    /// GET TronGrid dengan header API key + retry 429/5xx.
+    pub fn tron_get_json(&self, path: &str) -> WalletResult<Value> {
+        let bases = self.rpc_urls("tron")?;
+        let key = self.tron_api_key_option();
+        net::tron_get_json_path_urls(&bases, path, key.as_deref())
+    }
+
+    /// POST TronGrid dengan header API key + retry 429/5xx.
+    pub fn tron_post_json(&self, path: &str, body: &Value) -> WalletResult<Value> {
+        let bases = self.rpc_urls("tron")?;
+        let key = self.tron_api_key_option();
+        net::tron_post_json_path_urls(&bases, path, body, key.as_deref())
+    }
+
+    /// Broadcast TronGrid: header API key + retry hanya 429.
+    pub fn tron_broadcast_json(&self, path: &str, body: &Value) -> WalletResult<Value> {
+        let bases = self.rpc_urls("tron")?;
+        let key = self.tron_api_key_option();
+        net::tron_broadcast_json_path_urls(&bases, path, body, key.as_deref())
+    }
+
+    /// Aktivitas tidak biasa terakhir (saldo keluar besar tanpa tx
+    /// lokal), atau Null bila tidak ada. Untuk banner UI.
+    pub fn unusual_activity_json(&self) -> Value {
+        self.storage
+            .get_setting("unusual_activity")
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Amati saldo satu aset (dari get_portfolio / polling notifikasi).
+    /// Bila saldo keluar besar tanpa transaksi lokal keluar baru-baru
+    /// ini di jaringan yang sama, catat unusual_activity untuk banner
+    /// UI dan kembalikan catatannya. Observasi pertama / data tidak
+    /// cukup tidak pernah mengarang peringatan.
+    pub fn observe_balance(
+        &self,
+        wallet_id: i64,
+        network_id: &str,
+        symbol: &str,
+        decimals: u8,
+        balance_raw: &str,
+        contract: Option<&str>,
+    ) -> WalletResult<Option<Value>> {
+        let balance_raw = balance_raw.trim();
+        if balance_raw.is_empty() || !balance_raw.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let watch_key = format!("balance_watch_{wallet_id}");
+        let mut watch: serde_json::Map<String, Value> = self
+            .storage
+            .get_setting(&watch_key)?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let asset_key = format!(
+            "{network_id}:{symbol}:{}",
+            contract.unwrap_or_default().to_lowercase()
+        );
+        let now = net::now_unix();
+        let previous = watch.get(&asset_key).cloned();
+        let mut recorded: Option<Value> = None;
+        if let Some(previous) = previous {
+            let previous_raw = previous
+                .get("balance_raw")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let previous_at = previous.get("at_unix").and_then(|v| v.as_u64());
+            let age = previous_at.map(|at| now.saturating_sub(at));
+            // Transaksi lokal keluar/swap/revoke di jaringan sama,
+            // dari 2 jam sebelum observasi sebelumnya sampai sekarang,
+            // menjelaskan penurunan saldo (kirim dari aplikasi sendiri).
+            let window_start = previous_at.map(|at| at.saturating_sub(2 * 3600));
+            let has_recent_local = self
+                .storage
+                .list_transactions(wallet_id, 100)
+                .map(|txs| {
+                    txs.iter().any(|tx| {
+                        tx.network == network_id
+                            && matches!(tx.direction.as_str(), "out" | "swap" | "revoke")
+                            && match (window_start, net::unix_from_iso(&tx.created_at)) {
+                                (Some(start), Some(created)) => {
+                                    created >= start && created <= now + 300
+                                }
+                                _ => false,
+                            }
+                    })
+                })
+                .unwrap_or(false);
+            if let Some(outflow) = wallet_security::activity::detect_unusual_outflow(
+                symbol,
+                decimals,
+                previous_raw,
+                balance_raw,
+                age,
+                has_recent_local,
+            ) {
+                let record = json!({
+                    "wallet_id": wallet_id,
+                    "network": network_id,
+                    "symbol": symbol,
+                    "delta": format!(
+                        "-{}",
+                        wallet_core::format_units(&outflow.delta_raw, decimals)
+                    ),
+                    "delta_display": format!(
+                        "-{} {symbol}",
+                        wallet_core::format_units(&outflow.delta_raw, decimals)
+                    ),
+                    "delta_raw": outflow.delta_raw,
+                    "delta_percent": outflow.delta_percent,
+                    "previous_balance_display": format!(
+                        "{} {symbol}",
+                        wallet_core::format_units(previous_raw, decimals)
+                    ),
+                    "current_balance_display": format!(
+                        "{} {symbol}",
+                        wallet_core::format_units(balance_raw, decimals)
+                    ),
+                    "at": net::now_iso(),
+                });
+                let _ = self
+                    .storage
+                    .set_setting("unusual_activity", &record.to_string());
+                recorded = Some(record);
+            }
+        }
+        watch.insert(
+            asset_key,
+            json!({
+                "balance_raw": balance_raw,
+                "at_unix": now,
+                "at": net::now_iso(),
+            }),
+        );
+        let _ = self
+            .storage
+            .set_setting(&watch_key, &Value::Object(watch).to_string());
+        Ok(recorded)
     }
 
     pub fn testnets_enabled(&self) -> bool {
@@ -350,6 +538,7 @@ impl App {
             "wallets": self.wallets_json()?,
             "active_wallet_id": active_id,
             "active_wallet_name": active_name,
+            "unusual_activity": self.unusual_activity_json(),
         }))
     }
 
@@ -362,6 +551,37 @@ impl App {
             .unwrap_or(default)
     }
 
+    /// Data checklist Pusat Keamanan dari backend. Jumlah sesi
+    /// WalletConnect tidak di Rust (frontend yang memegang sesi WC);
+    /// biometrik aktif adalah flag yang disinkronkan frontend dari
+    /// status native (null = belum pernah disinkronkan, tanya native).
+    fn security_json(&self) -> WalletResult<Value> {
+        let wallet_id = self
+            .session_wallet_id()
+            .ok()
+            .or_else(|| self.storage.active_wallet_id().ok().flatten());
+        let approval_recorded_count = match wallet_id {
+            Some(id) => self.storage.list_recorded_approvals(id)?.len(),
+            None => 0,
+        };
+        let biometric_enabled = self
+            .storage
+            .get_setting("biometric_enabled")?
+            .map(|v| v == "1");
+        Ok(json!({
+            "approval_count": approval_recorded_count,
+            "approval_recorded_count": approval_recorded_count,
+            "approval_known_router_count": wallet_networks::DEX_CONFIGS.len(),
+            "auto_lock_minutes": self.storage.auto_lock_minutes()?,
+            "biometric_enabled": biometric_enabled,
+            "notifications_enabled": self.bool_setting("notifications_enabled", true),
+            "background_service_enabled": self.bool_setting("background_service_enabled", false),
+            "testnets_enabled": self.testnets_enabled(),
+            "trongrid_api_key_configured": !self.trongrid_api_key().is_empty(),
+            "unusual_activity": self.unusual_activity_json(),
+        }))
+    }
+
     fn settings_json(&self) -> WalletResult<Value> {
         let mut rpc_urls = serde_json::Map::new();
         for network in wallet_networks::NETWORKS {
@@ -370,6 +590,7 @@ impl App {
                 Value::String(self.rpc_url(network.id).unwrap_or_default()),
             );
         }
+        let security = self.security_json()?;
         Ok(json!({
             "relay_url": self.storage.relay_url()?,
             "auto_lock_minutes": self.storage.auto_lock_minutes()?,
@@ -379,6 +600,13 @@ impl App {
             "background_service_enabled": self.bool_setting("background_service_enabled", false),
             "wc_project_id": self.storage.get_setting("wc_project_id")?
                 .unwrap_or_else(|| wallet_storage::DEFAULT_WC_PROJECT_ID.to_string()),
+            // API key TronGrid lokal; kosong bila belum diatur.
+            // Tidak ikut backup (lihat backup_wc).
+            "trongrid_api_key": self.trongrid_api_key(),
+            "approval_count": security["approval_count"].clone(),
+            "biometric_enabled": security["biometric_enabled"].clone(),
+            "unusual_activity": self.unusual_activity_json(),
+            "security": security,
         }))
     }
 
@@ -598,6 +826,19 @@ impl App {
                 self.cmd_set_bool_setting(payload, "background_service_enabled")
             }
             "set_wc_project_id" => self.cmd_set_wc_project_id(payload),
+            // ---- v1.1.1 ----
+            "set_trongrid_api_key" => self.cmd_set_trongrid_api_key(payload),
+            "analyze_signing" => backup_wc::analyze_signing(self, payload),
+            "record_wc_approval" => backup_wc::record_wc_approval(self, payload),
+            "observe_balance" => self.cmd_observe_balance(payload),
+            "dismiss_unusual_activity" => {
+                self.session_seed()?;
+                self.storage.set_setting("unusual_activity", "")?;
+                Ok(json!({ "unusual_activity": Value::Null }))
+            }
+            "set_biometric_enabled" => {
+                self.cmd_set_bool_setting(payload, "biometric_enabled")
+            }
             other => Err(WalletError::InvalidInput(format!(
                 "command '{other}' tidak dikenal"
             ))),
@@ -757,6 +998,83 @@ impl App {
         Ok(json!({
             "wallet_name": wallet.map(|w| w.name),
             "addresses": addresses,
+        }))
+    }
+
+    fn cmd_set_trongrid_api_key(&self, payload: &Value) -> WalletResult<Value> {
+        self.session_seed()?; // wajib unlocked
+        let api_key = require_str(payload, "api_key")?.trim();
+        if api_key.is_empty() {
+            // Kosong = hapus API key.
+            self.storage.set_setting("trongrid_api_key", "")?;
+            return Ok(json!({ "trongrid_api_key": "", "configured": false }));
+        }
+        if api_key.len() < 8
+            || api_key.len() > 256
+            || !api_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(WalletError::InvalidInput(
+                "API key TronGrid tidak wajar: 8-256 karakter huruf/angka/-/_/. tanpa spasi"
+                    .into(),
+            ));
+        }
+        self.storage.set_setting("trongrid_api_key", api_key)?;
+        Ok(json!({ "trongrid_api_key": api_key, "configured": true }))
+    }
+
+    /// Observasi saldo dari polling notifikasi/frontend. Tanpa unlock
+    /// memakai wallet aktif (hanya alamat/saldo publik yang diamati).
+    fn cmd_observe_balance(&self, payload: &Value) -> WalletResult<Value> {
+        let network_id = payload
+            .get("network_id")
+            .or_else(|| payload.get("network"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| WalletError::InvalidInput("network_id wajib ada".into()))?;
+        let network = wallet_networks::network_by_id(network_id).ok_or_else(|| {
+            WalletError::InvalidInput(format!("jaringan '{network_id}' tidak dikenal"))
+        })?;
+        let symbol = payload
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or(network.symbol);
+        let decimals = payload
+            .get("decimals")
+            .and_then(|v| v.as_u64())
+            .map(|d| d as u8)
+            .unwrap_or_else(|| {
+                wallet_networks::KNOWN_TOKENS
+                    .iter()
+                    .find(|t| t.network_id == network_id && t.symbol == symbol)
+                    .map(|t| t.decimals)
+                    .unwrap_or(network.decimals)
+            });
+        let balance_raw = payload
+            .get("balance_raw")
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .ok_or_else(|| WalletError::InvalidInput("balance_raw wajib ada".into()))?;
+        let contract = payload.get("contract_address").and_then(|v| v.as_str());
+        let wallet_id = self
+            .session_wallet_id()
+            .ok()
+            .or_else(|| self.storage.active_wallet_id().ok().flatten())
+            .ok_or(WalletError::VaultNotFound)?;
+        let recorded = self.observe_balance(
+            wallet_id,
+            network_id,
+            symbol,
+            decimals,
+            &balance_raw,
+            contract,
+        )?;
+        Ok(json!({
+            "recorded": recorded.is_some(),
+            "unusual_activity": recorded.unwrap_or_else(|| self.unusual_activity_json()),
         }))
     }
 
@@ -1226,6 +1544,71 @@ mod tests {
         assert!(app
             .handle_command(&json!({"cmd": "set_rpc_url", "network_id": "bnb", "url": "http://jahat.example.com"}))
             .is_err());
+    }
+
+    #[test]
+    fn settings_trongrid_security_and_unusual_activity() {
+        let app = App::in_memory();
+        app.handle_command(&json!({
+            "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC,
+            "password": "password-uji-123",
+        }))
+        .unwrap();
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["trongrid_api_key"], "");
+        assert_eq!(settings["approval_count"], 0);
+        assert_eq!(settings["security"]["approval_known_router_count"], 3);
+        assert!(settings["unusual_activity"].is_null());
+        assert!(settings["biometric_enabled"].is_null());
+        app.handle_command(&json!({"cmd": "set_biometric_enabled", "enabled": true}))
+            .unwrap();
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["biometric_enabled"], true);
+        assert_eq!(settings["security"]["biometric_enabled"], true);
+
+        // Observasi pertama tidak mengarang; turun 90% tanpa tx lokal
+        // tercatat sebagai aktivitas tidak biasa.
+        let first = app
+            .handle_command(&json!({
+                "cmd": "observe_balance", "network_id": "tron", "symbol": "USDT",
+                "decimals": 6, "balance_raw": "100000000",
+            }))
+            .unwrap();
+        assert_eq!(first["recorded"], false);
+        let dropped = app
+            .handle_command(&json!({
+                "cmd": "observe_balance", "network_id": "tron", "symbol": "USDT",
+                "decimals": 6, "balance_raw": "10000000",
+            }))
+            .unwrap();
+        assert_eq!(dropped["recorded"], true);
+        assert_eq!(dropped["unusual_activity"]["network"], "tron");
+        assert_eq!(dropped["unusual_activity"]["symbol"], "USDT");
+        assert_eq!(dropped["unusual_activity"]["delta"], "-90");
+        let status = app.handle_command(&json!({"cmd": "status"})).unwrap();
+        assert_eq!(status["unusual_activity"]["delta_display"], "-90 USDT");
+        app.handle_command(&json!({"cmd": "dismiss_unusual_activity"})).unwrap();
+        let status = app.handle_command(&json!({"cmd": "status"})).unwrap();
+        assert!(status["unusual_activity"].is_null());
+
+        // Penurunan yang dijelaskan tx lokal keluar tidak dicatat.
+        app.handle_command(&json!({
+            "cmd": "observe_balance", "network_id": "tron", "symbol": "USDT",
+            "decimals": 6, "balance_raw": "100000000",
+        }))
+        .unwrap();
+        app.record_transaction(
+            "tron", "tx-lokal-1", "out", "90 USDT".into(), "1 TRX".into(),
+        )
+        .unwrap();
+        let explained = app
+            .handle_command(&json!({
+                "cmd": "observe_balance", "network_id": "tron", "symbol": "USDT",
+                "decimals": 6, "balance_raw": "10000000",
+            }))
+            .unwrap();
+        assert_eq!(explained["recorded"], false);
+        assert!(explained["unusual_activity"].is_null());
     }
 }
 

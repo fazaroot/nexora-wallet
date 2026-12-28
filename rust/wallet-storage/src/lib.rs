@@ -36,6 +36,12 @@ pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 5;
 pub const DEFAULT_WC_PROJECT_ID: &str = "aca2201c867450561da0bef88fa3da49";
 /// Nama wallet hasil migrasi dari vault tunggal v1.0.x.
 pub const MIGRATED_WALLET_NAME: &str = "Wallet Utama";
+/// Router QuickSwap SALAH yang pernah tercatat di v1.1.0. Hanya dipakai
+/// untuk membersihkan catatan approval lama saat migrasi (case-insensitive)
+/// dan menolak pencatatan ulang (mis. dari backup lama). Router yang
+/// benar ada di wallet-networks DEX_CONFIGS.
+pub const LEGACY_WRONG_QUICKSWAP_ROUTER: &str =
+    "0xa5E0829CaCEd8fF1959a144Ba716BD959F9668b8";
 
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -116,6 +122,56 @@ pub struct TransactionRecord {
     pub fee: String,
     pub status: String,
     pub created_at: String,
+    /// Pengirim/penerima bila diketahui dari API riwayat atau kiriman
+    /// aplikasi sendiri. Kosong = tidak diketahui (jangan dikarang);
+    /// deteksi dust hanya berjalan bila from_address terisi.
+    #[serde(default)]
+    pub from_address: String,
+    #[serde(default)]
+    pub to_address: String,
+    /// Jumlah mentah (satuan terkecil) + simbol/desimal aset, bila ada.
+    #[serde(default)]
+    pub amount_raw: String,
+    #[serde(default)]
+    pub asset_symbol: String,
+    #[serde(default)]
+    pub asset_decimals: Option<u8>,
+}
+
+impl Default for TransactionRecord {
+    fn default() -> Self {
+        TransactionRecord {
+            id: 0,
+            wallet_id: None,
+            network: String::new(),
+            tx_hash: String::new(),
+            direction: String::new(),
+            amount: String::new(),
+            fee: String::new(),
+            status: String::new(),
+            created_at: String::new(),
+            from_address: String::new(),
+            to_address: String::new(),
+            amount_raw: String::new(),
+            asset_symbol: String::new(),
+            asset_decimals: None,
+        }
+    }
+}
+
+/// Cache saldo token per wallet (mis. TRC-20) agar saat server TRON
+/// membatasi permintaan (429) UI menampilkan saldo terakhir yang
+/// jujur ditandai stale, bukan 0 palsu.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainTokenCacheRecord {
+    pub wallet_id: i64,
+    pub network: String,
+    pub contract: String,
+    pub symbol: String,
+    pub name: String,
+    pub decimals: u8,
+    pub balance_raw: String,
+    pub updated_at: String,
 }
 
 fn storage_err(e: rusqlite::Error) -> WalletError {
@@ -285,6 +341,17 @@ impl Storage {
                 address TEXT NOT NULL,
                 PRIMARY KEY (wallet_id, network_id)
             );
+            CREATE TABLE IF NOT EXISTS chain_token_cache (
+                wallet_id INTEGER NOT NULL,
+                network TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                name TEXT NOT NULL,
+                decimals INTEGER NOT NULL,
+                balance_raw TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (wallet_id, network, contract)
+            );
             ",
         )
         .map_err(storage_err)?;
@@ -293,6 +360,25 @@ impl Storage {
         for table in ["custom_tokens", "transactions", "drafts"] {
             add_column_if_missing(&tx, table, "wallet_id", "INTEGER")?;
         }
+        // Kolom detail riwayat untuk filter dust/spam (v1.1.1).
+        for (column, definition) in [
+            ("from_address", "TEXT NOT NULL DEFAULT ''"),
+            ("to_address", "TEXT NOT NULL DEFAULT ''"),
+            ("amount_raw", "TEXT NOT NULL DEFAULT ''"),
+            ("asset_symbol", "TEXT NOT NULL DEFAULT ''"),
+            ("asset_decimals", "INTEGER"),
+        ] {
+            add_column_if_missing(&tx, "transactions", column, definition)?;
+        }
+        // Migrasi v1.1.1: catatan approval ke router QuickSwap yang
+        // salah dibersihkan (case-insensitive). Approval on-chain ke
+        // alamat itu, bila benar-benar ada, bukan hasil swap aplikasi
+        // dan tidak boleh tampil sebagai router QuickSwap dikenal.
+        tx.execute(
+            "DELETE FROM approvals_recorded WHERE lower(spender) = lower(?1)",
+            params![LEGACY_WRONG_QUICKSWAP_ROUTER],
+        )
+        .map_err(storage_err)?;
 
         // Migrasi vault tunggal -> wallet pertama (blob sama persis).
         let wallet_count: i64 = tx
@@ -378,11 +464,18 @@ impl Storage {
                     fee TEXT NOT NULL,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    from_address TEXT NOT NULL DEFAULT '',
+                    to_address TEXT NOT NULL DEFAULT '',
+                    amount_raw TEXT NOT NULL DEFAULT '',
+                    asset_symbol TEXT NOT NULL DEFAULT '',
+                    asset_decimals INTEGER,
                     UNIQUE(wallet_id, network, tx_hash)
                 );
                 INSERT INTO transactions_new
-                    (id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at)
-                SELECT id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at
+                    (id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at,
+                     from_address, to_address, amount_raw, asset_symbol, asset_decimals)
+                SELECT id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at,
+                       from_address, to_address, amount_raw, asset_symbol, asset_decimals
                 FROM transactions;
                 DROP TABLE transactions;
                 ALTER TABLE transactions_new RENAME TO transactions;
@@ -549,6 +642,7 @@ impl Storage {
             "approvals_recorded",
             "portfolio_snapshots",
             "public_addresses",
+            "chain_token_cache",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE wallet_id = ?1"),
@@ -585,6 +679,7 @@ impl Storage {
             DELETE FROM approvals_recorded;
             DELETE FROM portfolio_snapshots;
             DELETE FROM public_addresses;
+            DELETE FROM chain_token_cache;
             DELETE FROM wallets;
             DELETE FROM vault;
             DELETE FROM settings WHERE key = 'active_wallet_id';
@@ -1024,11 +1119,13 @@ impl Storage {
     pub fn insert_transaction(&self, tx: &TransactionRecord) -> WalletResult<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO transactions(wallet_id, network, tx_hash, direction, amount, fee, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO transactions(wallet_id, network, tx_hash, direction, amount, fee, status, created_at,
+                from_address, to_address, amount_raw, asset_symbol, asset_decimals)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 tx.wallet_id, tx.network, tx.tx_hash, tx.direction, tx.amount, tx.fee,
-                tx.status, tx.created_at
+                tx.status, tx.created_at, tx.from_address, tx.to_address, tx.amount_raw,
+                tx.asset_symbol, tx.asset_decimals.map(|d| d as i64)
             ],
         )
         .map_err(storage_err)?;
@@ -1038,12 +1135,24 @@ impl Storage {
     pub fn upsert_transaction(&self, tx: &TransactionRecord) -> WalletResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO transactions(wallet_id, network, tx_hash, direction, amount, fee, status, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(wallet_id, network, tx_hash) DO UPDATE SET status = excluded.status",
+            "INSERT INTO transactions(wallet_id, network, tx_hash, direction, amount, fee, status, created_at,
+                from_address, to_address, amount_raw, asset_symbol, asset_decimals)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(wallet_id, network, tx_hash) DO UPDATE SET
+                status = excluded.status,
+                direction = CASE WHEN transactions.direction IN ('chain','')
+                    THEN excluded.direction ELSE transactions.direction END,
+                amount = CASE WHEN transactions.amount LIKE 'lihat explorer%'
+                    THEN excluded.amount ELSE transactions.amount END,
+                from_address = COALESCE(NULLIF(excluded.from_address,''), transactions.from_address),
+                to_address = COALESCE(NULLIF(excluded.to_address,''), transactions.to_address),
+                amount_raw = COALESCE(NULLIF(excluded.amount_raw,''), transactions.amount_raw),
+                asset_symbol = COALESCE(NULLIF(excluded.asset_symbol,''), transactions.asset_symbol),
+                asset_decimals = COALESCE(excluded.asset_decimals, transactions.asset_decimals)",
             params![
                 tx.wallet_id, tx.network, tx.tx_hash, tx.direction, tx.amount, tx.fee,
-                tx.status, tx.created_at
+                tx.status, tx.created_at, tx.from_address, tx.to_address, tx.amount_raw,
+                tx.asset_symbol, tx.asset_decimals.map(|d| d as i64)
             ],
         )
         .map_err(storage_err)?;
@@ -1058,7 +1167,8 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at
+                "SELECT id, wallet_id, network, tx_hash, direction, amount, fee, status, created_at,
+                        from_address, to_address, amount_raw, asset_symbol, asset_decimals
                  FROM transactions WHERE wallet_id = ?1 ORDER BY id DESC LIMIT ?2",
             )
             .map_err(storage_err)?;
@@ -1074,6 +1184,101 @@ impl Storage {
                     fee: r.get(6)?,
                     status: r.get(7)?,
                     created_at: r.get(8)?,
+                    from_address: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    to_address: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    amount_raw: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                    asset_symbol: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    asset_decimals: r.get::<_, Option<i64>>(13)?.map(|v| v as u8),
+                })
+            })
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err)?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------- cache saldo token chain
+    /// Ganti seluruh cache token satu jaringan untuk wallet ini dalam
+    /// satu transaksi (dipakai setelah daftar token berhasil dibaca
+    /// segar, agar token yang sudah tidak dimiliki tidak bangkit lagi
+    /// sebagai saldo stale).
+    pub fn replace_chain_token_cache(
+        &self,
+        wallet_id: i64,
+        network: &str,
+        records: &[ChainTokenCacheRecord],
+    ) -> WalletResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM chain_token_cache WHERE wallet_id = ?1 AND network = ?2",
+            params![wallet_id, network],
+        )
+        .map_err(storage_err)?;
+        for record in records {
+            tx.execute(
+                "INSERT INTO chain_token_cache
+                    (wallet_id, network, contract, symbol, name, decimals, balance_raw, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    wallet_id, network, record.contract, record.symbol, record.name,
+                    record.decimals as i64, record.balance_raw, record.updated_at
+                ],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    pub fn upsert_chain_token_cache(
+        &self,
+        record: &ChainTokenCacheRecord,
+    ) -> WalletResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chain_token_cache
+                (wallet_id, network, contract, symbol, name, decimals, balance_raw, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(wallet_id, network, contract) DO UPDATE SET
+                symbol = excluded.symbol, name = excluded.name,
+                decimals = excluded.decimals, balance_raw = excluded.balance_raw,
+                updated_at = excluded.updated_at",
+            params![
+                record.wallet_id, record.network, record.contract, record.symbol,
+                record.name, record.decimals as i64, record.balance_raw, record.updated_at
+            ],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
+
+    pub fn list_chain_token_cache(
+        &self,
+        wallet_id: i64,
+        network: &str,
+    ) -> WalletResult<Vec<ChainTokenCacheRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT wallet_id, network, contract, symbol, name, decimals, balance_raw, updated_at
+                 FROM chain_token_cache WHERE wallet_id = ?1 AND network = ?2
+                 ORDER BY contract ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![wallet_id, network], |r| {
+                Ok(ChainTokenCacheRecord {
+                    wallet_id: r.get(0)?,
+                    network: r.get(1)?,
+                    contract: r.get(2)?,
+                    symbol: r.get(3)?,
+                    name: r.get(4)?,
+                    decimals: r.get::<_, i64>(5)? as u8,
+                    balance_raw: r.get(6)?,
+                    updated_at: r.get(7)?,
                 })
             })
             .map_err(storage_err)?;
@@ -1310,6 +1515,11 @@ impl Storage {
         spender_label: &str,
         created_at: &str,
     ) -> WalletResult<i64> {
+        // Jangan pernah mencatat ulang router QuickSwap lama yang salah
+        // (mis. backup lama yang diimpor setelah migrasi pembersihan).
+        if spender.eq_ignore_ascii_case(LEGACY_WRONG_QUICKSWAP_ROUTER) {
+            return Ok(0);
+        }
         let existing = self
             .list_recorded_approvals(wallet_id)?
             .into_iter()
@@ -1618,6 +1828,7 @@ mod tests {
             fee: "21".into(),
             status: "pending".into(),
             created_at: "2026-12-28T00:00:00Z".into(),
+            ..Default::default()
         };
         storage.insert_transaction(&tx).unwrap();
         // Hash yang sama boleh ada di wallet lain.
@@ -1803,6 +2014,115 @@ mod tests {
             assert_eq!(vault_rows, 0, "vault lama harus kosong setelah migrasi");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+
+    #[test]
+    fn legacy_wrong_quickswap_approval_cleaned_on_open() {
+        let path = temp_db_path("legacy-approval");
+        let wallet_id = {
+            let storage = Storage::open(&path).unwrap();
+            storage
+                .insert_wallet("Wallet 1", b"blob1", "2026-12-28T00:00:00Z")
+                .unwrap()
+        };
+        // Sisipkan catatan lama langsung (seperti DB v1.1.0): router
+        // salah dalam dua kapitalisasi + satu approval sah.
+        {
+            let conn = Connection::open(&path).unwrap();
+            for spender in [
+                LEGACY_WRONG_QUICKSWAP_ROUTER,
+                "0xa5e0829caced8ff1959a144ba716bd959f9668b8",
+                "0x10ED43C718714eb63d5aA57B78B54704E256024E",
+            ] {
+                conn.execute(
+                    "INSERT INTO approvals_recorded
+                        (wallet_id, network_id, token, token_symbol, spender, spender_label, created_at)
+                     VALUES (?1, 'polygon', '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
+                             'USDT', ?2, 'QuickSwap V2 Router', '2026-12-28T00:00:00Z')",
+                    params![wallet_id, spender],
+                )
+                .unwrap();
+            }
+        }
+        let storage = Storage::open(&path).unwrap();
+        let approvals = storage.list_recorded_approvals(wallet_id).unwrap();
+        assert_eq!(approvals.len(), 1, "router salah harus dibersihkan: {approvals:?}");
+        assert_eq!(approvals[0].spender, "0x10ED43C718714eb63d5aA57B78B54704E256024E");
+        // Pencatatan ulang (mis. impor backup lama) juga ditolak diam-diam.
+        let id = storage
+            .record_approval(
+                wallet_id, "polygon",
+                "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", "USDT",
+                &LEGACY_WRONG_QUICKSWAP_ROUTER.to_lowercase(),
+                "QuickSwap V2 Router", "2026-12-29T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(storage.list_recorded_approvals(wallet_id).unwrap().len(), 1);
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn chain_token_cache_scoped_replace_and_wallet_delete() {
+        let storage = Storage::open_in_memory().unwrap();
+        let w1 = storage.insert_wallet("Wallet 1", b"blob1", "2026-12-28T00:00:00Z").unwrap();
+        let w2 = storage.insert_wallet("Wallet 2", b"blob2", "2026-12-28T00:00:00Z").unwrap();
+        let record = |wallet_id: i64, contract: &str, balance: &str| ChainTokenCacheRecord {
+            wallet_id,
+            network: "tron".into(),
+            contract: contract.into(),
+            symbol: "USDT".into(),
+            name: "Tether USD (TRC-20)".into(),
+            decimals: 6,
+            balance_raw: balance.into(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+        };
+        storage
+            .replace_chain_token_cache(w1, "tron", &[record(w1, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "5000000")])
+            .unwrap();
+        storage.upsert_chain_token_cache(&record(w2, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "7000000")).unwrap();
+        assert_eq!(storage.list_chain_token_cache(w1, "tron").unwrap()[0].balance_raw, "5000000");
+        assert_eq!(storage.list_chain_token_cache(w2, "tron").unwrap()[0].balance_raw, "7000000");
+        // Replace dengan daftar kosong = token tidak dimiliki lagi.
+        storage.replace_chain_token_cache(w1, "tron", &[]).unwrap();
+        assert!(storage.list_chain_token_cache(w1, "tron").unwrap().is_empty());
+        assert_eq!(storage.list_chain_token_cache(w2, "tron").unwrap().len(), 1);
+        storage.delete_wallet(w2).unwrap();
+        assert!(storage.list_chain_token_cache(w2, "tron").unwrap().is_empty());
+    }
+
+    #[test]
+    fn transaction_detail_fields_roundtrip_and_upsert_merge() {
+        let storage = Storage::open_in_memory().unwrap();
+        let w1 = storage.insert_wallet("Wallet 1", b"blob1", "2026-12-28T00:00:00Z").unwrap();
+        let mut tx = TransactionRecord {
+            wallet_id: Some(w1),
+            network: "tron".into(),
+            tx_hash: "abc123".into(),
+            direction: "chain".into(),
+            amount: "lihat explorer (TRX)".into(),
+            fee: "-".into(),
+            status: "confirmed".into(),
+            created_at: "2026-12-28T00:00:00Z".into(),
+            ..Default::default()
+        };
+        storage.upsert_transaction(&tx).unwrap();
+        // Refresh riwayat berikutnya membawa from+amount: terisi, bukan hilang.
+        tx.direction = "in".into();
+        tx.amount = "0.001 TRX".into();
+        tx.from_address = "TPengirimTakDikenal".into();
+        tx.amount_raw = "1000".into();
+        tx.asset_symbol = "TRX".into();
+        tx.asset_decimals = Some(6);
+        storage.upsert_transaction(&tx).unwrap();
+        let listed = storage.list_transactions(w1, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].direction, "in");
+        assert_eq!(listed[0].from_address, "TPengirimTakDikenal");
+        assert_eq!(listed[0].amount_raw, "1000");
+        assert_eq!(listed[0].asset_decimals, Some(6));
     }
 
     #[test]

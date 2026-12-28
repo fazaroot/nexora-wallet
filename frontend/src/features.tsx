@@ -17,10 +17,15 @@ import {
   type WalletSettings,
 } from './bridge';
 import {
-  CopyButton, EVM_NETWORKS, GenericPreviewView, ICONS, Icon, KvRow, Warning,
+  CopyButton, EVM_NETWORKS, GenericPreviewView, ICONS, Icon, KvRow,
+  SigningGuardPanel, Warning,
   errText, fmtDate, networkLabel, notifyUser, sanitizeErrorText, shortAddr,
   txStatusLabel, watchTxStatus,
 } from './ui';
+import {
+  analyzeCalldata, analyzePersonalSign, analyzeTypedData, guardAcksSatisfied,
+  mergeGuard, normalizeBackendGuard,
+} from './guard';
 import { DEFAULT_WC_PROJECT_ID, parseWcUri, chainLabel, caipChainToNetwork, decodeSignMessage, personalSignParts, summarizeWcTransaction } from './wc';
 import type { WcProposal, WcRequest, WcSessionInfo } from './walletconnect';
 
@@ -206,6 +211,11 @@ function ApprovalRow({
         </div>
         <div className="small-text">
           Spender: {approval.spender_label || 'Tidak dikenal'}
+          {/dapp|walletconnect/i.test(`${approval.spender_label} ${approval.source}`) ? (
+            <span className="chip warn approval-chip">
+              Dari dApp{approval.spender_label ? `: ${approval.spender_label}` : ''}
+            </span>
+          ) : null}
         </div>
         <div className="mono break small-text">{approval.spender}</div>
         <div className="muted small-text">
@@ -308,7 +318,7 @@ export function ApprovalsSection({ onExecuted }: { onExecuted: () => void }) {
   };
 
   return (
-    <div className="card">
+    <div className="card" id="approval-manager">
       <h2>Approval Token (Izin Spender)</h2>
       <p className="muted small-text">
         Daftar ini mencakup approval yang <strong>tercatat aplikasi</strong> dan{' '}
@@ -440,6 +450,48 @@ interface ChainToken {
   contract: string; // mint (SPL) / contract (TRC-20)
   balanceDisplay: string | null;
   error: string | null;
+  // v1.1.1 TRC-20: data cache saat TronGrid sibuk/429 (opsional dari backend)
+  cachedAt?: string;
+  stale?: boolean;
+  cacheNote?: string;
+}
+
+type Trc20TokenExt = Trc20Token & {
+  cached_at?: string | null;
+  stale?: boolean;
+  cache_note?: string | null;
+};
+
+/** Jam HH:MM lokal dari cached_at (ISO/epoch); fallback fmtDate. */
+function fmtCacheTime(raw: string | undefined): string {
+  if (!raw) return '';
+  const epochMatch = /^epoch:(\d+)$/.exec(raw.trim());
+  const d = epochMatch
+    ? new Date(Number(epochMatch[1]) * 1000)
+    : /^\d+$/.test(raw.trim())
+      ? new Date(Number(raw.trim()) * (raw.trim().length <= 10 ? 1000 : 1))
+      : new Date(raw);
+  if (Number.isNaN(d.getTime())) return fmtDate(raw);
+  return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+}
+
+/**
+ * Error 429/rate-limit spesifik dari backend sudah disanitasi di Rust dan
+ * ditampilkan apa adanya; error lain tetap disanitasi + dipotong di UI.
+ */
+function displayChainError(raw: string): string {
+  if (/\b429\b|rate.?limit|terlalu banyak permintaan|server sibuk|trongrid/i.test(raw)) {
+    return raw.trim();
+  }
+  return sanitizeErrorText(raw);
+}
+
+function cacheNoteText(t: ChainToken): string {
+  if (t.cacheNote?.trim()) return sanitizeErrorText(t.cacheNote);
+  const jam = fmtCacheTime(t.cachedAt);
+  return jam
+    ? `Data terakhir ${jam}, server sibuk — saldo bisa sudah berubah.`
+    : 'Data dari cache, server sibuk — saldo bisa sudah berubah.';
 }
 
 function ChainTokensSection({
@@ -463,6 +515,7 @@ function ChainTokensSection({
   const [preview, setPreview] = useState<GenericPreview | null>(null);
   const [password, setPassword] = useState('');
   const [confirmed, setConfirmed] = useState(false);
+  const [guardAcks, setGuardAcks] = useState<Record<string, boolean>>({});
   const [result, setResult] = useState<SendResult | null>(null);
   const [qr, setQr] = useState('');
 
@@ -477,14 +530,17 @@ function ChainTokensSection({
         })));
       } else {
         const res = await bridge.trc20Tokens();
-        setTokens(res.tokens.map((t: Trc20Token) => ({
+        setTokens(res.tokens.map((t: Trc20TokenExt) => ({
           key: t.contract, symbol: t.symbol, name: t.name, contract: t.contract,
           balanceDisplay: t.balance_display, error: t.error,
+          cachedAt: t.cached_at ?? undefined, stale: t.stale, cacheNote: t.cache_note ?? undefined,
         })));
       }
     } catch (e) {
-      setError(errText(e));
-      setTokens([]);
+      // Simpan daftar lama bila ada (mis. TronGrid 429): lebih jujur
+      // menampilkan data terakhir + error spesifik daripada daftar kosong.
+      setError(e instanceof Error ? e.message : String(e));
+      setTokens((prev) => prev ?? []);
     } finally {
       setBusy('');
     }
@@ -502,7 +558,22 @@ function ChainTokensSection({
   }, [receiveAddress]);
 
   const amountValid = /^\d+(\.\d+)?$/.test(amount.trim()) && Number(amount) > 0;
-  const invalidate = () => { setPreview(null); setConfirmed(false); setResult(null); };
+  // Signing Guard: guard backend dari pratinjau bila ada; fallback lokal
+  // ringkasan transfer token (risiko rendah, tanpa checkbox tambahan).
+  const sendAssessment = preview
+    ? mergeGuard(normalizeBackendGuard(preview), (() => {
+        const local = analyzeCalldata({ to: to.trim() || null, data: '0x' });
+        local.summary = {
+          function_name: `Transfer ${selected?.symbol ?? 'token'} (${isSpl ? 'SPL' : 'TRC-20'})`,
+          token: selected?.symbol,
+          amount_display: amount.trim() ? `${amount.trim()} ${selected?.symbol ?? ''}` : undefined,
+          to: to.trim() || undefined,
+          contract: selected?.contract,
+        };
+        return local;
+      })())
+    : null;
+  const invalidate = () => { setPreview(null); setConfirmed(false); setGuardAcks({}); setResult(null); };
 
   const runPreview = async () => {
     if (!selected) return;
@@ -554,7 +625,7 @@ function ChainTokensSection({
           ? 'Token SPL yang terdeteksi di alamat Solana wallet ini. Mengirim ke alamat yang belum punya akun token (ATA) bisa memerlukan rent SOL tambahan — pratinjau menampilkannya sebelum kamu menandatangani.'
           : 'Token TRC-20 yang terdeteksi di alamat TRON wallet ini. Transfer TRC-20 memakai energy/bandwidth; bila energy kurang, sebagian fee bisa dibakar dari saldo TRX — periksa pratinjau sebelum menandatangani.'}
       </p>
-      {error ? <p className="error">{error}</p> : null}
+      {error ? <p className="error">{displayChainError(error)}</p> : null}
       {tokens === null ? (
         <p className="muted">Memuat token {isSpl ? 'SPL' : 'TRC-20'} dari jaringan…</p>
       ) : tokens.length === 0 ? (
@@ -582,8 +653,14 @@ function ChainTokensSection({
                 <span className="muted small-text block-text mono">
                   {isSpl ? 'Mint' : 'Contract'}: {shortAddr(t.contract, 8, 6)}
                 </span>
+                {t.stale || t.cacheNote ? (
+                  <span className="cache-note block-text">
+                    <span className="chip warn">Data cache</span>{' '}
+                    <span className="muted small-text">{cacheNoteText(t)}</span>
+                  </span>
+                ) : null}
                 {t.error ? (
-                  <span className="error small-text block-text">{sanitizeErrorText(t.error)}</span>
+                  <span className="error small-text block-text">{displayChainError(t.error)}</span>
                 ) : null}
               </span>
               <span className="asset-card-side">
@@ -630,6 +707,12 @@ function ChainTokensSection({
             <span className="mono break">{selected.contract}</span>
           </KvRow>
           <KvRow label="Saldo">{selected.balanceDisplay ?? '—'} {selected.symbol}</KvRow>
+          {selected.stale || selected.cacheNote ? (
+            <p className="warn-text small-text">
+              Saldo di atas dari cache. {cacheNoteText(selected)} Pratinjau
+              transaksi tetap memeriksa saldo/fee terbaru sebelum tanda tangan.
+            </p>
+          ) : null}
           <label className="field">
             <span>Alamat tujuan ({isSpl ? 'Solana' : 'TRON'})</span>
             <input type="text" autoCapitalize="none" autoCorrect="off" spellCheck={false}
@@ -665,6 +748,14 @@ function ChainTokensSection({
           {preview ? (
             <>
               <GenericPreviewView preview={preview} title="Pratinjau — Periksa Sebelum Kirim" />
+              {sendAssessment ? (
+                <SigningGuardPanel
+                  assessment={sendAssessment}
+                  acks={guardAcks}
+                  onAckChange={(text, checked) =>
+                    setGuardAcks((prev) => ({ ...prev, [text]: checked }))}
+                />
+              ) : null}
               {isSpl ? (
                 <p className="muted small-text">
                   Bila penerima belum punya akun token untuk mint ini, rent ATA
@@ -686,11 +777,19 @@ function ChainTokensSection({
                 <input type="password" autoComplete="current-password" value={password}
                   onChange={(e) => setPassword(e.target.value)} />
               </label>
-              <button type="button" className="btn primary block big"
-                disabled={!!busy || !confirmed || !password}
-                onClick={() => void execute()}>
-                {busy === 'execute' ? 'Mengirim…' : `Kirim ${amount.trim()} ${selected.symbol}`}
-              </button>
+              {sendAssessment?.blocked ? (
+                <p className="error">
+                  Pengiriman diblokir pemeriksaan keamanan. Batalkan pratinjau ini
+                  dan periksa kembali alamat serta tokennya.
+                </p>
+              ) : (
+                <button type="button" className="btn primary block big"
+                  disabled={!!busy || !confirmed || !password ||
+                    (sendAssessment ? !guardAcksSatisfied(sendAssessment, guardAcks) : false)}
+                  onClick={() => void execute()}>
+                  {busy === 'execute' ? 'Mengirim…' : `Kirim ${amount.trim()} ${selected.symbol}`}
+                </button>
+              )}
             </>
           ) : null}
           {result ? (
@@ -876,7 +975,7 @@ export function WalletManager({
   };
 
   return (
-    <div className="card">
+    <div className="card" id="kelola-wallet">
       <h2>Wallet Saya</h2>
       <p className="muted small-text">
         Setiap wallet punya frasa pemulihan dan kata sandi sendiri. Hanya satu
@@ -1253,7 +1352,7 @@ export function BackupSection({ onImported }: { onImported: () => Promise<void> 
   };
 
   return (
-    <div className="card">
+    <div className="card" id="backup-terenkripsi">
       <h2>Backup Terenkripsi</h2>
       <p className="muted small-text">
         Backup berisi vault wallet terenkripsi dengan kata sandi backup yang
@@ -1443,8 +1542,20 @@ export function WalletConnectSection({
   };
 
   return (
-    <div className="card">
+    <div className="card" id="walletconnect">
       <h2>WalletConnect v2</h2>
+      {sessions.length > 0 ? (
+        <div className="warn-box" role="alert">
+          <Icon d={ICONS.alert} />
+          <div>
+            <strong>{sessions.length} sesi dApp masih aktif</strong> (
+            {sessions.map((x) => x.peerName).join(', ')}). Sesi aktif bisa
+            mengirim permintaan tanda tangan kapan pun. Putuskan sesi yang sudah
+            tidak dipakai di daftar “Sesi Aktif” di bawah — terutama setelah
+            selesai memakai dApp.
+          </div>
+        </div>
+      ) : null}
       <p className="muted small-text">
         Hubungkan wallet ke dApp lewat WalletConnect. Setiap proposal sesi dan
         permintaan tanda tangan/transaksi SELALU ditampilkan untuk persetujuan
@@ -1582,6 +1693,16 @@ export function WcProposalModal({
       aria-label="Proposal sesi WalletConnect">
       <div className="modal-card">
         <h2 className="modal-title">Permintaan Koneksi dApp</h2>
+        <div className="guard-domain">
+          <span className="muted small-text">dApp yang meminta koneksi</span>
+          <span className="guard-domain-name break">
+            {proposal.peerUrl || proposal.peerName}
+          </span>
+          {proposal.peerUrl ? (
+            <span className="muted small-text">{proposal.peerName}</span>
+          ) : null}
+          <span className="chip warn">Sesi baru — pertama kali terhubung</span>
+        </div>
         <KvRow label="dApp">{proposal.peerName}</KvRow>
         {proposal.peerUrl ? (
           <KvRow label="Situs"><span className="break">{proposal.peerUrl}</span></KvRow>
@@ -1605,8 +1726,21 @@ export function WcProposalModal({
         <p className="muted small-text">
           Menyetujui hanya membagikan alamat publikmu ke dApp ini. Setiap tanda
           tangan dan transaksi tetap meminta persetujuan manual + kata sandi
-          terpisah. Pastikan nama dan situs dApp sesuai yang kamu buka — dApp
-          palsu meniru nama/situs terkenal.
+          terpisah, lengkap dengan pemeriksaan pola drain (unlimited approve,
+          setApprovalForAll, permit, blind signing). Pastikan nama dan situs
+          dApp sesuai yang kamu buka — dApp palsu meniru nama/situs terkenal.
+        </p>
+        {proposal.methods.some((m) =>
+          ['eth_sendTransaction', 'eth_signTypedData_v4', 'personal_sign'].includes(m)) ? (
+          <p className="warn-text small-text">
+            dApp ini akan bisa meminta tanda tangan/transaksi. Kamu selalu bisa
+            menolak tiap permintaan dan memutuskan sesi ini kapan pun di
+            Pengaturan → WalletConnect.
+          </p>
+        ) : null}
+        <p className="guard-education">
+          Ingat: dApp yang sah <strong>tidak pernah</strong> meminta frasa
+          pemulihan (seed phrase) atau kunci privat.
         </p>
         {error ? <p className="error">{error}</p> : null}
         <div className="btn-row">
@@ -1627,16 +1761,58 @@ export function WcProposalModal({
 
 export function WcRequestModal({
   request,
+  peerUrl,
+  isNewSession,
   onApprove,
   onReject,
 }: {
   request: WcRequest;
-  onApprove: (request: WcRequest, password: string) => Promise<void>;
+  peerUrl?: string;
+  isNewSession?: boolean;
+  onApprove: (request: WcRequest, password: string, meta?: { guardAcknowledged: boolean; peerUrl?: string }) => Promise<void>;
   onReject: (request: WcRequest) => Promise<void>;
 }) {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [guardAcks, setGuardAcks] = useState<Record<string, boolean>>({});
+  const [backendGuard, setBackendGuard] = useState<ReturnType<typeof normalizeBackendGuard>>(null);
+
+  // Guard backend bila tersedia: field guard pada request, atau command
+  // analyze_signing opsional di bridge (bentuk argumen defensif; kegagalan
+  // diabaikan karena analisis lokal tetap melindungi).
+  useEffect(() => {
+    let alive = true;
+    const embedded = normalizeBackendGuard(request);
+    if (embedded) {
+      setBackendGuard(embedded);
+      return () => { alive = false; };
+    }
+    const analyze = bridge.analyzeSigning;
+    if (typeof analyze === 'function') {
+      const networkId = caipChainToNetwork(request.chainId) ?? undefined;
+      const args: Parameters<typeof analyze>[0] = { network_id: networkId, source: 'walletconnect' };
+      if (request.method === 'personal_sign') {
+        args.kind = 'personal_sign';
+        args.message = personalSignParts(request.params)?.message ?? '';
+      } else if (request.method === 'eth_signTypedData_v4') {
+        const params = Array.isArray(request.params) ? request.params : [];
+        args.kind = 'typed_data';
+        args.typed_data_json = typeof params[1] === 'string' ? params[1] : JSON.stringify(params[1] ?? {});
+      } else if (request.method === 'eth_sendTransaction') {
+        const sum = summarizeWcTransaction(request.params);
+        args.kind = 'transaction';
+        args.to = sum?.to;
+        args.value_wei = sum?.valueWei;
+        args.data = sum?.data;
+      }
+      analyze(args)
+        .then((res) => { if (alive) setBackendGuard(normalizeBackendGuard(res)); })
+        .catch(() => { /* fallback lokal */ });
+    }
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request.id, request.topic]);
 
   const network = caipChainToNetwork(request.chainId);
   const supported =
@@ -1702,10 +1878,43 @@ export function WcRequestModal({
     ) : <p className="error">Parameter transaksi tidak terbaca.</p>;
   }
 
+  const nativeSymbol =
+    network === 'bnb' ? 'BNB' : network === 'polygon' ? 'POL' : 'ETH';
+  const localAssessment = (() => {
+    if (request.method === 'personal_sign') {
+      const parts = personalSignParts(request.params);
+      return analyzePersonalSign(parts?.message ?? '');
+    }
+    if (request.method === 'eth_signTypedData_v4') {
+      const params = Array.isArray(request.params) ? request.params : [];
+      return analyzeTypedData(params[1] ?? null);
+    }
+    if (request.method === 'eth_sendTransaction') {
+      const sum = summarizeWcTransaction(request.params);
+      const txRaw = Array.isArray(request.params) ? request.params[0] : request.params;
+      const from =
+        txRaw && typeof txRaw === 'object' && typeof (txRaw as { from?: unknown }).from === 'string'
+          ? ((txRaw as { from: string }).from)
+          : null;
+      return analyzeCalldata({
+        to: sum?.to ?? null,
+        data: sum?.data ?? '0x',
+        valueWei: sum?.valueWei ?? null,
+        nativeSymbol,
+        userAddress: from,
+      });
+    }
+    return analyzeCalldata({ data: '0x' });
+  })();
+  const assessment = mergeGuard(backendGuard, localAssessment);
+  const hasUnlimited = assessment.findings.some(
+    (f) => f.code === 'unlimited_approve' || f.code === 'unlimited_permit',
+  );
+
   const act = async (kind: 'approve' | 'reject') => {
     setBusy(kind); setError('');
     try {
-      if (kind === 'approve') await onApprove(request, password);
+      if (kind === 'approve') await onApprove(request, password, { guardAcknowledged: guardAcksSatisfied(assessment, guardAcks), peerUrl });
       else await onReject(request);
       setPassword('');
     } catch (e) {
@@ -1720,7 +1929,6 @@ export function WcRequestModal({
       aria-label="Permintaan WalletConnect">
       <div className="modal-card">
         <h2 className="modal-title">Permintaan dari dApp</h2>
-        <KvRow label="dApp">{request.peerName}</KvRow>
         <KvRow label="Metode"><span className="mono">{request.method}</span></KvRow>
         <KvRow label="Jaringan">{chainLabel(request.chainId)}</KvRow>
         {!supported ? (
@@ -1729,7 +1937,30 @@ export function WcRequestModal({
               ? `Jaringan ${request.chainId} tidak didukung NEXORA Wallet. Permintaan ini hanya bisa ditolak.`
               : `Metode ${request.method} tidak didukung. Permintaan ini hanya bisa ditolak.`}
           </Warning>
-        ) : detail}
+        ) : (
+          <>
+            <SigningGuardPanel
+              assessment={assessment}
+              acks={guardAcks}
+              onAckChange={(text, checked) =>
+                setGuardAcks((prev) => ({ ...prev, [text]: checked }))}
+              domain={peerUrl || undefined}
+              peerName={request.peerName}
+              isNewSession={isNewSession}
+              showSessionExit
+            />
+            {hasUnlimited && !assessment.blocked ? (
+              <p className="warn-text small-text">
+                Jalan aman untuk unlimited approve: <strong>Tolak Permintaan</strong>{' '}
+                di bawah, lalu di dApp pilih approval sejumlah persis kebutuhan
+                transaksi bila tersedia. Aplikasi tidak bisa mengubah jumlah
+                approval yang diminta dApp dari layar ini. Bila tetap menyetujui,
+                approval tercatat dan bisa dicabut di menu Aset → Approval Token.
+              </p>
+            ) : null}
+            {detail}
+          </>
+        )}
         {supported ? (
           <>
             <label className="field">
@@ -1745,8 +1976,9 @@ export function WcRequestModal({
         ) : null}
         {error ? <p className="error">{error}</p> : null}
         <div className="btn-row">
-          {supported ? (
-            <button type="button" className="btn primary" disabled={!!busy || !password}
+          {supported && !assessment.blocked ? (
+            <button type="button" className="btn primary"
+              disabled={!!busy || !password || !guardAcksSatisfied(assessment, guardAcks)}
               onClick={() => void act('approve')}>
               {busy === 'approve' ? 'Menandatangani…' : 'Setujui & Tandatangani'}
             </button>

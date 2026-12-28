@@ -85,3 +85,20 @@ private key, password, atau token asli.
   bisa tetap membunuh proses; itu batas platform, bukan jaminan.
 - Scan QR tidak menyimpan gambar kamera; URI pembayaran tetap
   divalidasi jaringan dan alamatnya sebelum kirim.
+
+## v1.1.1
+
+- Signing Guard menganalisis permintaan WalletConnect sebelum tanda
+  tangan: unlimited approve, setApprovalForAll, permit/Permit2,
+  blind sign, multicall approve+transfer, dan transferFrom dari
+  alamat sendiri (diblokir) ditandai dengan tingkat risiko dan teks
+  pengakuan. Simulasi `eth_call` yang revert memblokir eksekusi.
+  Guard adalah lapisan peringatan, bukan jaminan: dApp jahat tetap
+  bisa meminta transaksi yang terlihat sah.
+- API key TronGrid disimpan lokal sebagai setting, hanya dikirim
+  sebagai header ke api.trongrid.io atau base TRON yang dikonfigurasi
+  pengguna, tidak di-log, dan tidak pernah masuk file backup.
+- Transaksi dust dari pengirim tak dikenal ditandai di riwayat;
+  jangan berinteraksi dengan pengirimnya atau menyalin alamat dari
+  riwayat masuk (address poisoning). Saldo keluar besar yang tidak
+  dimulai dari aplikasi dicatat untuk banner peringatan.

@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod activity;
+pub mod signing_guard;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RiskCategory {
     /// Fakta terverifikasi dari sumber, bukan penilaian keamanan.

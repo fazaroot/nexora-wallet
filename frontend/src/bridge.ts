@@ -24,6 +24,7 @@ export interface WalletStatus {
   wallets?: WalletInfo[];
   active_wallet_id?: string | number | null;
   active_wallet_name?: string | null;
+  unusual_activity?: UnusualActivity | null;
 }
 
 export interface Address {
@@ -60,6 +61,34 @@ export interface TokenMetadata {
   total_supply_display: string;
 }
 
+export interface UnusualActivity {
+  wallet_id: number;
+  network: string;
+  symbol: string;
+  /** Delta bertanda, mis. "-90" (tanpa simbol). */
+  delta: string;
+  delta_display: string;
+  delta_raw: string;
+  delta_percent: number;
+  previous_balance_display: string;
+  current_balance_display: string;
+  at: string;
+}
+
+export interface SecurityChecklist {
+  approval_count: number;
+  approval_recorded_count: number;
+  approval_known_router_count: number;
+  auto_lock_minutes: number;
+  /** null = belum disinkronkan dari status native biometrik. */
+  biometric_enabled: boolean | null;
+  notifications_enabled: boolean;
+  background_service_enabled: boolean;
+  testnets_enabled: boolean;
+  trongrid_api_key_configured: boolean;
+  unusual_activity: UnusualActivity | null;
+}
+
 export interface WalletSettings {
   relay_url: string;
   auto_lock_minutes: number;
@@ -69,6 +98,13 @@ export interface WalletSettings {
   notifications_enabled?: boolean;
   background_service_enabled?: boolean;
   wc_project_id?: string;
+  // v1.1.1
+  /** API key TronGrid lokal; string kosong bila belum diatur. Tidak ikut backup. */
+  trongrid_api_key: string;
+  approval_count?: number;
+  biometric_enabled?: boolean | null;
+  unusual_activity?: UnusualActivity | null;
+  security?: SecurityChecklist;
 }
 
 export interface Contact {
@@ -104,6 +140,22 @@ export interface Approval {
 }
 
 export interface PricePoint { t: string | number; price: number }
+export interface PriceCandle {
+  t: string | number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+export interface PriceVolume { t: string | number; volume: number }
+export interface PriceHistory {
+  symbol: string;
+  days: number;
+  points: PricePoint[];
+  candles: PriceCandle[];
+  volumes: PriceVolume[];
+  source?: string;
+}
 export interface PortfolioPoint { t: string | number; total_usd: number }
 
 export interface SplToken {
@@ -125,6 +177,10 @@ export interface Trc20Token {
   balance_raw: string | null;
   balance_display: string | null;
   error: string | null;
+  // v1.1.1: saldo cache saat TronGrid 429/gagal jaringan.
+  cached_at?: string | null;
+  stale?: boolean;
+  cache_note?: string | null;
 }
 
 /** Pratinjau generik SPL/TRC-20/revoke: field inti sama seperti SendPreview,
@@ -171,6 +227,7 @@ export interface Portfolio {
   stale: boolean;
   partial?: boolean;
   failed_count?: number;
+  unusual_activity?: UnusualActivity | null;
 }
 
 export interface SendPreview {
@@ -201,7 +258,13 @@ export interface HistoryTx {
   status: string;
   created_at: string;
   explorer_url: string;
+  // v1.1.1 filter dust/spam; from_address null bila tidak diketahui.
+  from_address?: string | null;
+  to_address?: string | null;
+  is_dust?: boolean;
+  spam_label?: string | null;
 }
+export type Transaction = HistoryTx;
 
 export interface InspectResult {
   category: string;
@@ -229,6 +292,66 @@ export interface SwapResult {
   approval_tx_hash: string | null;
   explorer_url: string;
   status: string;
+}
+
+export type SigningGuardRisk = 'low' | 'medium' | 'high' | 'critical';
+
+export interface SigningGuardFinding {
+  code: string;
+  severity: SigningGuardRisk;
+  title: string;
+  detail: string;
+  /** Teks pengakuan wajib untuk severity high/critical. */
+  ack_text?: string;
+}
+
+export interface SigningGuardSummary {
+  function_name: string;
+  token: string | null;
+  amount_display: string | null;
+  spender: string | null;
+  to: string | null;
+  native_value_display: string;
+}
+
+export interface SigningGuardSimulation {
+  /** true sukses, false revert/tidak tersedia, null tidak berlaku. */
+  ok: boolean | null;
+  status: 'ok' | 'revert' | 'unavailable' | 'not_applicable' | 'not_run';
+  revert_reason?: string;
+}
+
+export interface SigningGuard {
+  risk: SigningGuardRisk;
+  findings: SigningGuardFinding[];
+  summary: SigningGuardSummary;
+  simulation: SigningGuardSimulation;
+  blocked: boolean;
+  block_reason?: string;
+}
+
+export interface AnalyzeSigningArgs {
+  kind?: 'transaction' | 'personal_sign' | 'typed_data';
+  network_id?: string;
+  to?: string;
+  value_wei?: string;
+  value?: string;
+  data?: string;
+  data_hex?: string;
+  message?: string;
+  typed_data_json?: string;
+  typed_data?: Record<string, unknown>;
+  simulate?: boolean;
+  source?: 'internal' | 'walletconnect';
+  internal?: boolean;
+}
+
+export interface WcGuardOptions {
+  /** Wajib true untuk risiko high/critical setelah pengguna membaca finding. */
+  guard_acknowledged?: boolean;
+  dapp_name?: string;
+  dapp_domain?: string;
+  network_id?: string;
 }
 
 export interface AiDraft {
@@ -471,7 +594,7 @@ export const bridge = {
 
   // --- v1.1.0: grafik ---
   priceHistory: (symbol: string, days: number) =>
-    command<{ points: PricePoint[]; source: string }>('price_history', { symbol, days }),
+    command<PriceHistory>('price_history', { symbol, days }),
   portfolioHistory: () =>
     command<{ points: PortfolioPoint[] }>('portfolio_history'),
 
@@ -498,15 +621,20 @@ export const bridge = {
     }),
 
   // --- v1.1.0: WalletConnect signing (selalu konfirmasi password di UI) ---
-  wcPersonalSign: (message: string, password: string) =>
-    command<{ signature: string; address: string }>('wc_personal_sign', { message, password }),
-  wcSignTypedData: (typedDataJson: string, password: string) =>
-    command<{ signature: string; address?: string }>('wc_sign_typed_data', {
-      typed_data_json: typedDataJson, password,
-    }),
+  wcPersonalSign: (message: string, password: string, options?: WcGuardOptions) =>
+    command<{ signature: string; address: string; guard?: SigningGuard }>(
+      'wc_personal_sign',
+      { message, password, ...(options ?? {}) },
+    ),
+  wcSignTypedData: (typedDataJson: string, password: string, options?: WcGuardOptions) =>
+    command<{ signature: string; address?: string; guard?: SigningGuard }>(
+      'wc_sign_typed_data',
+      { typed_data_json: typedDataJson, password, ...(options ?? {}) },
+    ),
   wcSendTransaction: (args: {
     network_id: string; to: string; value_wei: string; data: string; password: string;
-  }) => command<SendResult>('wc_send_transaction', { ...args }),
+  } & WcGuardOptions) =>
+    command<SendResult & { guard?: SigningGuard }>('wc_send_transaction', { ...args }),
 
   // --- v1.1.0: pengaturan notifikasi/background/WC ---
   setNotifications: (enabled: boolean) =>
@@ -515,6 +643,43 @@ export const bridge = {
     command<Record<string, never>>('set_background_service', { enabled }),
   setWcProjectId: (projectId: string) =>
     command<Record<string, never>>('set_wc_project_id', { project_id: projectId }),
+
+  // --- v1.1.1: API key TronGrid (kosong = hapus), Signing Guard, keamanan ---
+  setTrongridApiKey: (apiKey: string) =>
+    command<{ trongrid_api_key: string; configured: boolean }>(
+      'set_trongrid_api_key',
+      { api_key: apiKey },
+    ),
+  analyzeSigning: (args: AnalyzeSigningArgs) =>
+    command<{ guard: SigningGuard }>('analyze_signing', { ...args }),
+  recordWcApproval: (args: {
+    network_id: string;
+    token: string;
+    spender: string;
+    token_symbol?: string;
+    dapp_name?: string;
+    dapp_domain?: string;
+    spender_label?: string;
+  }) =>
+    command<{ recorded: boolean; id: number; spender_label: string }>(
+      'record_wc_approval',
+      { ...args },
+    ),
+  observeBalance: (args: {
+    network_id: string;
+    symbol?: string;
+    balance_raw: string;
+    decimals?: number;
+    contract_address?: string;
+  }) =>
+    command<{ recorded: boolean; unusual_activity: UnusualActivity | null }>(
+      'observe_balance',
+      { ...args },
+    ),
+  dismissUnusualActivity: () =>
+    command<{ unusual_activity: null }>('dismiss_unusual_activity'),
+  setBiometricEnabled: (enabled: boolean) =>
+    command<Record<string, never>>('set_biometric_enabled', { enabled }),
 
   // --- Method plugin tambahan (Kotlin), fallback jujur di browser ---
 

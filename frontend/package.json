@@ -1,13 +1,13 @@
 {
   "name": "nexora-wallet-frontend",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "tsc src/mnemonic.ts src/mnemonic.test.ts src/qr.ts src/wc.ts src/chart.ts src/balance.ts src/pure.test.ts --outDir .test-build --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck && node .test-build/mnemonic.test.js && node .test-build/pure.test.js"
+    "test": "tsc src/mnemonic.ts src/mnemonic.test.ts src/qr.ts src/wc.ts src/chart.ts src/balance.ts src/guard.ts src/pure.test.ts --outDir .test-build --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck && node .test-build/mnemonic.test.js && node .test-build/pure.test.js"
   },
   "dependencies": {
     "@capacitor/core": "^7.4.0",

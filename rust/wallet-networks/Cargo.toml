@@ -8,3 +8,8 @@ description = "Registry jaringan dan aset prioritas NEXORA Wallet"
 [dependencies]
 wallet-core = { path = "../wallet-core" }
 serde.workspace = true
+
+[dev-dependencies]
+# Hanya untuk verifikasi checksum EIP-55 registry di unit test;
+# wallet-networks tidak bergantung wallet-evm (hindari circular dep).
+sha3 = "0.10"

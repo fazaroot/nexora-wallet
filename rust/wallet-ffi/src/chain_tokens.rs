@@ -309,7 +309,8 @@ pub fn spl_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
         .as_str()
         .ok_or_else(|| WalletError::InvalidInput("sendTransaction tanpa signature".into()))?
         .to_string();
-    app.record_transaction(
+    let owner = wallet_solana::address_from_seed(&seed)?;
+    app.record_transaction_detailed(
         "solana",
         &signature,
         "out",
@@ -319,6 +320,11 @@ pub fn spl_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             format_units("5000", 9),
             if params.needs_ata { " + rent ATA" } else { "" }
         ),
+        &owner,
+        &params.to,
+        &params.amount_raw.to_string(),
+        &params.token.symbol,
+        Some(params.token.decimals),
     )?;
     Ok(json!({
         "tx_hash": signature,
@@ -334,11 +340,35 @@ struct Trc20Token {
     symbol: String,
     name: String,
     decimals: u8,
-    balance_raw: String,
+    /// None = saldo tidak diketahui (error), bukan 0 palsu.
+    balance_raw: Option<String>,
     error: Option<String>,
+    cached_at: Option<String>,
+    stale: bool,
+    cache_note: Option<String>,
 }
 
 impl Trc20Token {
+    fn fresh(
+        contract: String,
+        symbol: String,
+        name: String,
+        decimals: u8,
+        balance_raw: String,
+        error: Option<String>,
+    ) -> Self {
+        Trc20Token {
+            contract,
+            symbol,
+            name,
+            decimals,
+            balance_raw: Some(balance_raw),
+            error,
+            cached_at: None,
+            stale: false,
+            cache_note: None,
+        }
+    }
     fn to_json(&self) -> Value {
         json!({
             "contract": self.contract,
@@ -346,11 +376,20 @@ impl Trc20Token {
             "name": self.name,
             "decimals": self.decimals,
             "balance_raw": self.balance_raw,
-            "balance_display": format_units(&self.balance_raw, self.decimals),
+            "balance_display": self.balance_raw.as_ref()
+                .map(|raw| format_units(raw, self.decimals)),
             "error": self.error,
+            "cached_at": self.cached_at,
+            "stale": self.stale,
+            "cache_note": self.cache_note,
         })
     }
 }
+
+/// Maksimal token non-USDT yang metadata on-chain-nya diambil per
+/// panggilan (sekuensial + jeda), agar tidak memicu rate limit 429.
+const MAX_TRC20_METADATA_FETCH: usize = 30;
+const TRC20_METADATA_DELAY_MS: u64 = 150;
 
 /// Panggilan constant contract TronGrid; kembalikan word hasil pertama.
 fn tron_constant_call(
@@ -360,9 +399,7 @@ fn tron_constant_call(
     function_selector: &str,
     parameter_hex: &str,
 ) -> WalletResult<Vec<u8>> {
-    let bases = app.rpc_urls("tron")?;
-    let response = net::post_json_path_urls(
-        &bases,
+    let response = app.tron_post_json(
         "/wallet/triggerconstantcontract",
         &json!({
             "owner_address": owner,
@@ -405,12 +442,16 @@ fn tron_token_metadata(
             wallet_tron::USDT_TRC20_DECIMALS,
         ));
     }
+    // Sekuensial dengan jeda kecil antar panggilan agar tidak memicu
+    // rate limit TronGrid (429). USDT tidak pernah sampai sini.
     let symbol_bytes = tron_constant_call(app, owner, contract, "symbol()", "")?;
     let symbol = wallet_evm::abi::decode_string(&symbol_bytes)
         .map_err(|_| WalletError::InvalidInput("contract tidak menjawab symbol()".into()))?;
+    std::thread::sleep(std::time::Duration::from_millis(TRC20_METADATA_DELAY_MS));
     let name = tron_constant_call(app, owner, contract, "name()", "")
         .and_then(|bytes| wallet_evm::abi::decode_string(&bytes))
         .unwrap_or_else(|_| symbol.clone());
+    std::thread::sleep(std::time::Duration::from_millis(TRC20_METADATA_DELAY_MS));
     let decimals_bytes = tron_constant_call(app, owner, contract, "decimals()", "")?;
     if decimals_bytes.len() < 32 {
         return Err(WalletError::InvalidInput("decimals() contract tidak valid".into()));
@@ -431,89 +472,244 @@ fn tron_token_balance(app: &App, owner: &str, contract: &str) -> WalletResult<St
     wallet_tron::u256_word_to_decimal(&word[..32])
 }
 
-pub fn trc20_tokens(app: &App) -> WalletResult<Value> {
-    let seed = app.session_seed()?;
-    let owner = wallet_tron::address_from_seed(&seed)?;
-    let bases = app.rpc_urls("tron")?;
-    // Daftar token dari akun TronGrid (bisa kosong untuk akun baru).
+/// Parse daftar saldo TRC-20 dari respons /v1/accounts/{addr}.
+/// Saldo dari sini dipakai apa adanya — tidak ada balanceOf ulang
+/// untuk token terdaftar (mengurangi request ke TronGrid).
+pub(crate) fn parse_trc20_account_balances(info: &Value) -> Vec<(String, String)> {
     let mut balances: Vec<(String, String)> = Vec::new();
-    if let Ok(info) = net::get_json_path_urls(&bases, &format!("/v1/accounts/{owner}")) {
-        if let Some(account) = info
-            .get("data")
-            .and_then(|d| d.as_array())
-            .and_then(|arr| arr.first())
-        {
-            if let Some(trc20) = account.get("trc20").and_then(|v| v.as_array()) {
-                for entry in trc20 {
-                    if let Some(map) = entry.as_object() {
-                        for (contract, balance) in map {
-                            let balance_text = balance
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .or_else(|| balance.as_u64().map(|n| n.to_string()))
-                                .unwrap_or_else(|| "0".to_string());
-                            balances.push((contract.clone(), balance_text));
+    if let Some(account) = info
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|arr| arr.first())
+    {
+        if let Some(trc20) = account.get("trc20").and_then(|v| v.as_array()) {
+            for entry in trc20 {
+                if let Some(map) = entry.as_object() {
+                    for (contract, balance) in map {
+                        if balances.iter().any(|(c, _)| c == contract) {
+                            continue;
+                        }
+                        let balance_text = balance
+                            .as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| balance.as_u64().map(|n| n.to_string()));
+                        if let Some(balance_text) = balance_text {
+                            if balance_text.chars().all(|c| c.is_ascii_digit())
+                                && !balance_text.is_empty()
+                            {
+                                balances.push((contract.clone(), balance_text));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    // USDT TRC-20 selalu dicek on-chain, walau belum ada di daftar akun.
+    // USDT dulu, lalu saldo bukan-nol, lalu kontrak (stabil).
+    balances.sort_by(|a, b| {
+        let a_usdt = a.0 == wallet_tron::USDT_TRC20_CONTRACT;
+        let b_usdt = b.0 == wallet_tron::USDT_TRC20_CONTRACT;
+        b_usdt
+            .cmp(&a_usdt)
+            .then((a.1 == "0").cmp(&(b.1 == "0")))
+            .then(a.0.cmp(&b.0))
+    });
+    balances
+}
+
+/// Token stale dari cache saat TronGrid gagal (429/jaringan).
+pub(crate) fn stale_trc20_tokens(
+    cache: &[wallet_storage::ChainTokenCacheRecord],
+    cause: &str,
+) -> Vec<Value> {
+    let mut records: Vec<_> = cache.iter().collect();
+    records.sort_by(|a, b| {
+        let a_usdt = a.contract == wallet_tron::USDT_TRC20_CONTRACT;
+        let b_usdt = b.contract == wallet_tron::USDT_TRC20_CONTRACT;
+        b_usdt.cmp(&a_usdt).then(a.contract.cmp(&b.contract))
+    });
+    records
+        .into_iter()
+        .map(|record| {
+            Trc20Token {
+                contract: record.contract.clone(),
+                symbol: record.symbol.clone(),
+                name: record.name.clone(),
+                decimals: record.decimals,
+                balance_raw: Some(record.balance_raw.clone()),
+                error: None,
+                cached_at: Some(record.updated_at.clone()),
+                stale: true,
+                cache_note: Some(format!(
+                    "Saldo terakhir dari {} (cache lokal). {cause}",
+                    record.updated_at
+                )),
+            }
+            .to_json()
+        })
+        .collect()
+}
+
+pub fn trc20_tokens(app: &App) -> WalletResult<Value> {
+    let seed = app.session_seed()?;
+    let wallet_id = app.session_wallet_id()?;
+    let owner = wallet_tron::address_from_seed(&seed)?;
+    let cache = app
+        .storage
+        .list_chain_token_cache(wallet_id, "tron")
+        .unwrap_or_default();
+    let cache_by_contract: std::collections::HashMap<&str, &wallet_storage::ChainTokenCacheRecord> =
+        cache.iter().map(|r| (r.contract.as_str(), r)).collect();
+
+    // Satu request daftar akun (header API key + retry di net).
+    let info = match app.tron_get_json(&format!("/v1/accounts/{owner}")) {
+        Ok(info) => info,
+        Err(e) => {
+            // Gagal 429/jaringan: cache stale jujur, atau error spesifik.
+            if cache.is_empty() {
+                return Err(e);
+            }
+            return Ok(json!({
+                "tokens": stale_trc20_tokens(&cache, &e.to_string()),
+                "stale": true,
+            }));
+        }
+    };
+    let mut balances = parse_trc20_account_balances(&info);
+
+    // USDT TRC-20 selalu dicek on-chain bila belum terdaftar di akun.
+    let mut usdt_error: Option<String> = None;
     if !balances
         .iter()
         .any(|(contract, _)| contract == wallet_tron::USDT_TRC20_CONTRACT)
     {
         match tron_token_balance(app, &owner, wallet_tron::USDT_TRC20_CONTRACT) {
-            Ok(balance) => balances.push((wallet_tron::USDT_TRC20_CONTRACT.to_string(), balance)),
+            Ok(balance) => {
+                balances.insert(
+                    0,
+                    (wallet_tron::USDT_TRC20_CONTRACT.to_string(), balance),
+                );
+            }
             Err(e) => {
-                return Ok(json!({
-                    "tokens": [{
-                        "contract": wallet_tron::USDT_TRC20_CONTRACT,
-                        "symbol": "USDT",
-                        "name": "Tether USD (TRC-20)",
-                        "decimals": wallet_tron::USDT_TRC20_DECIMALS,
-                        "balance_raw": "0",
-                        "balance_display": "0",
-                        "error": e.to_string(),
-                    }],
-                }));
+                // Ada cache USDT: tampilkan stale. Tanpa cache: error
+                // per token dengan saldo null, bukan 0 palsu.
+                usdt_error = Some(e.to_string());
             }
         }
     }
-    let mut tokens = Vec::new();
+
+    let mut tokens: Vec<Trc20Token> = Vec::new();
+    let mut cache_records: Vec<wallet_storage::ChainTokenCacheRecord> = Vec::new();
+    let now = net::now_iso();
+    let mut metadata_fetched = 0usize;
     for (contract, balance_raw) in balances {
-        match tron_token_metadata(app, &owner, &contract) {
-            Ok((symbol, name, decimals)) => tokens.push(Trc20Token {
-                contract,
-                symbol,
-                name,
-                decimals,
-                balance_raw,
-                error: None,
-            }),
-            Err(e) => tokens.push(Trc20Token {
-                symbol: short_mint(&contract),
-                name: "Token TRC-20".to_string(),
-                contract,
-                decimals: 0,
-                balance_raw,
-                error: Some(format!(
-                    "metadata token tidak terbaca: {e}. Saldo ditampilkan dalam satuan raw."
-                )),
-            }),
+        let is_usdt = contract == wallet_tron::USDT_TRC20_CONTRACT;
+        // Metadata dari cache lokal dulu: saldo segar dari /v1/accounts,
+        // metadata token praktis tidak berubah — hemat request.
+        let cached_metadata = cache_by_contract
+            .get(contract.as_str())
+            .map(|r| (r.symbol.clone(), r.name.clone(), r.decimals));
+        let metadata: Result<(String, String, u8), WalletError> = if is_usdt {
+            Ok((
+                "USDT".to_string(),
+                "Tether USD (TRC-20)".to_string(),
+                wallet_tron::USDT_TRC20_DECIMALS,
+            ))
+        } else if let Some(cached) = cached_metadata.clone() {
+            Ok(cached)
+        } else if metadata_fetched >= MAX_TRC20_METADATA_FETCH {
+            Err(WalletError::Network(format!(
+                "metadata tidak diambil: batas {MAX_TRC20_METADATA_FETCH} token per refresh \
+                 untuk menghindari rate limit TronGrid"
+            )))
+        } else {
+            if metadata_fetched > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    TRC20_METADATA_DELAY_MS,
+                ));
+            }
+            metadata_fetched += 1;
+            tron_token_metadata(app, &owner, &contract)
+        };
+        match metadata {
+            Ok((symbol, name, decimals)) => {
+                cache_records.push(wallet_storage::ChainTokenCacheRecord {
+                    wallet_id,
+                    network: "tron".into(),
+                    contract: contract.clone(),
+                    symbol: symbol.clone(),
+                    name: name.clone(),
+                    decimals,
+                    balance_raw: balance_raw.clone(),
+                    updated_at: now.clone(),
+                });
+                tokens.push(Trc20Token::fresh(
+                    contract, symbol, name, decimals, balance_raw, None,
+                ));
+            }
+            Err(e) => {
+                // Metadata gagal tapi saldo segar diketahui: tampilkan
+                // raw dengan error jelas; tidak masuk cache.
+                tokens.push(Trc20Token::fresh(
+                    contract.clone(),
+                    short_mint(&contract),
+                    "Token TRC-20".to_string(),
+                    0,
+                    balance_raw,
+                    Some(format!(
+                        "metadata token tidak terbaca: {e}. Saldo ditampilkan dalam satuan raw."
+                    )),
+                ));
+            }
         }
     }
-    // USDT dulu, lalu saldo bukan-nol.
-    tokens.sort_by(|a, b| {
-        let a_usdt = a.contract == wallet_tron::USDT_TRC20_CONTRACT;
-        let b_usdt = b.contract == wallet_tron::USDT_TRC20_CONTRACT;
-        b_usdt
-            .cmp(&a_usdt)
-            .then((a.balance_raw == "0").cmp(&(b.balance_raw == "0")))
-    });
+
+    if let Some(error) = usdt_error {
+        if let Some(cached) = cache_by_contract.get(wallet_tron::USDT_TRC20_CONTRACT) {
+            let mut stale = stale_trc20_tokens(
+                std::slice::from_ref(*cached),
+                &error,
+            );
+            if let Some(token) = stale.pop() {
+                // USDT stale di depan; token segar lain tetap tampil.
+                let mut all = vec![token];
+                all.extend(tokens.iter().map(|t| t.to_json()));
+                // Cache segar token lain tetap disimpan di bawah.
+                let _ = app
+                    .storage
+                    .replace_chain_token_cache(wallet_id, "tron", &cache_records);
+                // Kembalikan catatan cache USDT yang baru saja terhapus
+                // oleh replace di atas.
+                let _ = app.storage.upsert_chain_token_cache(cached);
+                return Ok(json!({ "tokens": all, "stale": true }));
+            }
+        }
+        tokens.insert(
+            0,
+            Trc20Token {
+                contract: wallet_tron::USDT_TRC20_CONTRACT.to_string(),
+                symbol: "USDT".to_string(),
+                name: "Tether USD (TRC-20)".to_string(),
+                decimals: wallet_tron::USDT_TRC20_DECIMALS,
+                balance_raw: None,
+                error: Some(error),
+                cached_at: None,
+                stale: false,
+                cache_note: None,
+            },
+        );
+    }
+
+    // Sukses: simpan cache saldo terakhir per wallet. Token yang
+    // metadata-nya gagal dan tidak punya cache tidak ikut tersimpan.
+    let _ = app
+        .storage
+        .replace_chain_token_cache(wallet_id, "tron", &cache_records);
+    // USDT dulu, lalu saldo bukan-nol (balances sudah terurut, tapi
+    // token error USDT disisipkan di depan di atas).
     Ok(json!({
         "tokens": tokens.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+        "stale": false,
     }))
 }
 
@@ -539,14 +735,10 @@ fn tron_fee_estimate(
     parameter_hex: &str,
 ) -> (Option<u64>, u64, Vec<String>) {
     let mut warnings = Vec::new();
-    let bases = match app.rpc_urls("tron") {
-        Ok(bases) => bases,
-        Err(_) => return (None, 0, warnings),
-    };
-    // Estimasi energy via triggerconstantcontract transfer.
+    // Estimasi energy via triggerconstantcontract transfer
+    // (header API key + retry 429/5xx).
     let mut estimated_energy: Option<u64> = None;
-    if let Ok(response) = net::post_json_path_urls(
-        &bases,
+    if let Ok(response) = app.tron_post_json(
         "/wallet/triggerconstantcontract",
         &json!({
             "owner_address": owner,
@@ -561,7 +753,7 @@ fn tron_fee_estimate(
     // Harga chain: getEnergyFee (sun/energy), getTransactionFee (sun/bandwidth).
     let mut energy_price_sun: u64 = 420;
     let mut bandwidth_price_sun: u64 = 1000;
-    if let Ok(params) = net::get_json_path_urls(&bases, "/wallet/getchainparameters") {
+    if let Ok(params) = app.tron_get_json("/wallet/getchainparameters") {
         if let Some(list) = params.get("chainParameter").and_then(|v| v.as_array()) {
             for entry in list {
                 let key = entry.get("key").and_then(|v| v.as_str()).unwrap_or("");
@@ -576,8 +768,7 @@ fn tron_fee_estimate(
     }
     // Resource akun: energy/bandwidth gratis yang tersedia.
     let (mut energy_available, mut bandwidth_available) = (0u64, 0u64);
-    if let Ok(resource) = net::post_json_path_urls(
-        &bases,
+    if let Ok(resource) = app.tron_post_json(
         "/wallet/getaccountresource",
         &json!({ "address": owner, "visible": true }),
     ) {
@@ -696,9 +887,7 @@ pub fn trc20_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
     // fee_limit: 2x estimasi, minimal 10 TRX, maksimal 200 TRX.
     let fee_limit = (params.estimated_fee_sun.saturating_mul(2))
         .clamp(10_000_000, 200_000_000);
-    let bases = app.rpc_urls("tron")?;
-    let created = net::post_json_path_urls(
-        &bases,
+    let created = app.tron_post_json(
         "/wallet/triggersmartcontract",
         &json!({
             "owner_address": owner,
@@ -740,7 +929,7 @@ pub fn trc20_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
     let mut signed = transaction;
     signed["signature"] = json!([signature]);
     let broadcast =
-        net::post_json_path_urls(&bases, "/wallet/broadcasttransaction", &signed)?;
+        app.tron_broadcast_json("/wallet/broadcasttransaction", &signed)?;
     let success = broadcast
         .get("result")
         .and_then(|v| v.as_bool())
@@ -755,7 +944,7 @@ pub fn trc20_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             wallet_core::sanitize_external_error(message)
         )));
     }
-    app.record_transaction(
+    app.record_transaction_detailed(
         "tron",
         &tx_id,
         "out",
@@ -764,6 +953,11 @@ pub fn trc20_send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             "estimasi {} TRX (bandwidth/energy)",
             format_units(&params.estimated_fee_sun.to_string(), 6)
         ),
+        &owner,
+        &params.to,
+        &params.amount_raw,
+        &params.symbol,
+        Some(params.decimals),
     )?;
     Ok(json!({
         "tx_hash": tx_id,
@@ -784,5 +978,45 @@ mod tests {
         );
         assert_eq!(known_spl_mint("MintTidakDikenal1111111111111111111111111"), None);
         assert_eq!(short_mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), "EPjF…Dt1v");
+    }
+
+    #[test]
+    fn trc20_account_balances_parse_sort_dedupe() {
+        let info = json!({
+            "data": [{
+                "trc20": [
+                    { "TTokenLain": "500" },
+                    { "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t": "1000000" },
+                    { "TTokenLain": "999" },
+                    { "TRusak": "bukan-angka" }
+                ]
+            }]
+        });
+        let balances = parse_trc20_account_balances(&info);
+        assert_eq!(balances.len(), 2);
+        // USDT dulu walau urutan API lain; duplikat diambil yang pertama.
+        assert_eq!(balances[0].0, wallet_tron::USDT_TRC20_CONTRACT);
+        assert_eq!(balances[1], ("TTokenLain".to_string(), "500".to_string()));
+        assert!(parse_trc20_account_balances(&json!({ "data": [] })).is_empty());
+    }
+
+    #[test]
+    fn stale_trc20_tokens_marked_with_cached_at_and_note() {
+        let cache = vec![wallet_storage::ChainTokenCacheRecord {
+            wallet_id: 1,
+            network: "tron".into(),
+            contract: wallet_tron::USDT_TRC20_CONTRACT.into(),
+            symbol: "USDT".into(),
+            name: "Tether USD (TRC-20)".into(),
+            decimals: 6,
+            balance_raw: "2500000".into(),
+            updated_at: "2026-12-29T01:00:00Z".into(),
+        }];
+        let tokens = stale_trc20_tokens(&cache, "Server TRON membatasi (HTTP 429)");
+        assert_eq!(tokens[0]["stale"], true);
+        assert_eq!(tokens[0]["cached_at"], "2026-12-29T01:00:00Z");
+        assert_eq!(tokens[0]["balance_display"], "2.5");
+        assert!(tokens[0]["cache_note"].as_str().unwrap().contains("429"));
+        assert!(tokens[0]["error"].is_null());
     }
 }

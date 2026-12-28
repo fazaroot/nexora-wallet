@@ -253,6 +253,21 @@ fn approval_json(app: &App, item: &ApprovalItem) -> Value {
             "error": error,
         })
     };
+    // Catatan lama dengan checksum/format alamat tidak valid ditandai
+    // error per item, bukan menggagalkan daftar / memanggil RPC.
+    for (label, address) in [("token", &item.token), ("spender", &item.spender)] {
+        if let Err(e) = wallet_evm::validate_evm_address(address) {
+            return base(
+                None,
+                None,
+                false,
+                item.token_symbol.clone(),
+                Some(format!(
+                    "Catatan approval tidak valid: alamat {label} {address} gagal validasi ({e}).                      Catatan ini diabaikan untuk revoke; periksa manual di explorer bila ragu."
+                )),
+            );
+        }
+    }
     let seed = match app.session_seed() {
         Ok(seed) => seed,
         Err(e) => {
@@ -362,9 +377,11 @@ pub fn list_approvals(app: &App) -> WalletResult<Value> {
         .map(|record| ApprovalItem {
             id: record.id,
             network_id: record.network_id,
-            token: record.token,
+            token: wallet_evm::validate_evm_address(&record.token)
+                .unwrap_or(record.token),
             token_symbol: record.token_symbol,
-            spender: record.spender,
+            spender: wallet_evm::validate_evm_address(&record.spender)
+                .unwrap_or(record.spender),
             spender_label: if record.spender_label.is_empty() {
                 "Spender tercatat".to_string()
             } else {
@@ -555,6 +572,144 @@ fn coingecko_id(symbol: &str) -> Option<&'static str> {
     }
 }
 
+/// Hari OHLC CoinGecko yang didukung; snap ke nilai didukung
+/// terkecil yang >= days (1/7/30 persis untuk pilihan UI).
+pub(crate) fn coingecko_ohlc_days(days: u64) -> u64 {
+    for supported in [1u64, 7, 14, 30, 90, 180, 365] {
+        if days <= supported {
+            return supported;
+        }
+    }
+    365
+}
+
+fn downsample_points(points: Vec<Value>, max_points: usize) -> Vec<Value> {
+    if points.len() <= max_points {
+        return points;
+    }
+    let step = points.len() as f64 / max_points as f64;
+    let mut sampled = Vec::with_capacity(max_points + 1);
+    let mut index = 0.0;
+    while (index as usize) < points.len() {
+        sampled.push(points[index as usize].clone());
+        index += step;
+    }
+    if sampled.last() != points.last() {
+        if let Some(last) = points.last() {
+            sampled.push(last.clone());
+        }
+    }
+    sampled
+}
+
+/// Parse market_chart CoinGecko -> (points, volumes). t dalam detik.
+pub(crate) fn parse_market_chart(response: &Value) -> (Vec<Value>, Vec<Value>) {
+    let parse_series = |key: &str, value_key: &str, positive: bool| -> Vec<Value> {
+        response
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let pair = entry.as_array()?;
+                        let t_ms = pair.first()?.as_f64()?;
+                        let value = pair.get(1)?.as_f64()?;
+                        if !value.is_finite() || (positive && value <= 0.0) || value < 0.0 {
+                            return None;
+                        }
+                        Some(json!({ "t": (t_ms / 1000.0) as i64, value_key: value }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        downsample_points(parse_series("prices", "price", true), 200),
+        downsample_points(parse_series("total_volumes", "volume", false), 200),
+    )
+}
+
+/// Parse /ohlc CoinGecko: [[t_ms, open, high, low, close], ...].
+pub(crate) fn parse_ohlc(response: &Value) -> Vec<Value> {
+    response
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let row = entry.as_array()?;
+                    if row.len() < 5 {
+                        return None;
+                    }
+                    let t_ms = row[0].as_f64()?;
+                    let open = row[1].as_f64()?;
+                    let high = row[2].as_f64()?;
+                    let low = row[3].as_f64()?;
+                    let close = row[4].as_f64()?;
+                    if ![open, high, low, close]
+                        .iter()
+                        .all(|v| v.is_finite() && *v > 0.0)
+                    {
+                        return None;
+                    }
+                    Some(json!({
+                        "t": (t_ms / 1000.0) as i64,
+                        "open": open,
+                        "high": high,
+                        "low": low,
+                        "close": close,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Gabung hasil market_chart + ohlc. Salah satu gagal tidak
+/// menggagalkan semuanya selama data lain ada; semua gagal/kosong =
+/// error jujur. Mengembalikan (response, lengkap?).
+pub(crate) fn combine_price_history(
+    symbol: &str,
+    days: u64,
+    market: WalletResult<Value>,
+    ohlc: WalletResult<Value>,
+) -> WalletResult<(Value, bool)> {
+    let (points, volumes, market_error) = match &market {
+        Ok(response) => {
+            let (points, volumes) = parse_market_chart(response);
+            (points, volumes, None)
+        }
+        Err(e) => (Vec::new(), Vec::new(), Some(e.to_string())),
+    };
+    let (candles, ohlc_error) = match &ohlc {
+        Ok(response) => (parse_ohlc(response), None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    let has_market = !points.is_empty() || !volumes.is_empty();
+    let has_candles = !candles.is_empty();
+    if !has_market && !has_candles {
+        return Err(WalletError::Network(format!(
+            "Riwayat harga {symbol} tidak tersedia dari CoinGecko. \
+             market_chart: {}. ohlc: {}.",
+            market_error.unwrap_or_else(|| "data kosong".into()),
+            ohlc_error.unwrap_or_else(|| "data kosong".into())
+        )));
+    }
+    let complete = has_market && has_candles;
+    Ok((
+        json!({
+            "symbol": symbol,
+            "days": days,
+            "points": points,
+            "candles": candles,
+            "volumes": volumes,
+            "source": "CoinGecko",
+        }),
+        complete,
+    ))
+}
+
 pub fn price_history(app: &App, payload: &Value) -> WalletResult<Value> {
     let symbol = require_str(payload, "symbol")?.trim().to_uppercase();
     let coin_id = coingecko_id(&symbol).ok_or_else(|| {
@@ -567,65 +722,42 @@ pub fn price_history(app: &App, payload: &Value) -> WalletResult<Value> {
     if days == 0 || days > 365 {
         return Err(WalletError::InvalidInput("days harus 1-365".into()));
     }
-    // Cache 10 menit di settings agar tidak kena rate-limit CoinGecko.
+    // Cache per symbol+days di settings agar tidak kena rate-limit
+    // CoinGecko: lengkap 10 menit, parsial (satu sumber gagal) 2 menit.
+    // Cache format lama (tanpa candles/volumes) dianggap miss.
     let cache_key = format!("price_history_{symbol}_{days}");
     if let Ok(Some(cached)) = app.storage.get_setting(&cache_key) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&cached) {
             let fetched_at = parsed.get("fetched_at").and_then(|v| v.as_u64()).unwrap_or(0);
-            if net::now_unix().saturating_sub(fetched_at) < 600 {
-                if let Some(points) = parsed.get("points") {
-                    return Ok(json!({ "points": points, "source": "CoinGecko" }));
+            let complete = parsed.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ttl = if complete { 600 } else { 120 };
+            if net::now_unix().saturating_sub(fetched_at) < ttl {
+                if let Some(response) = parsed.get("response") {
+                    if response.get("candles").is_some() && response.get("volumes").is_some() {
+                        return Ok(response.clone());
+                    }
                 }
             }
         }
     }
-    let url = format!(
+    let market_url = format!(
         "https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=usd&days={days}"
     );
-    let response = net::get_json(&url).map_err(|e| {
-        WalletError::Network(format!(
-            "Riwayat harga {symbol} tidak tersedia dari CoinGecko. {e}"
-        ))
-    })?;
-    let prices = response
-        .get("prices")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            WalletError::Network(format!(
-                "Riwayat harga {symbol} tidak tersedia dari CoinGecko (respons kosong)."
-            ))
-        })?;
-    let mut points: Vec<Value> = prices
-        .iter()
-        .filter_map(|entry| {
-            let pair = entry.as_array()?;
-            let t_ms = pair.first()?.as_f64()?;
-            let price = pair.get(1)?.as_f64()?;
-            Some(json!({ "t": (t_ms / 1000.0) as i64, "price": price }))
-        })
-        .collect();
-    if points.is_empty() {
-        return Err(WalletError::Network(format!(
-            "Riwayat harga {symbol} tidak tersedia dari CoinGecko (data kosong)."
-        )));
-    }
-    // Turunkan resolusi ke maks ~200 titik agar payload ringan.
-    if points.len() > 200 {
-        let step = points.len() as f64 / 200.0;
-        let mut sampled = Vec::with_capacity(201);
-        let mut index = 0.0;
-        while (index as usize) < points.len() {
-            sampled.push(points[index as usize].clone());
-            index += step;
-        }
-        if sampled.last() != points.last() {
-            sampled.push(points.last().unwrap().clone());
-        }
-        points = sampled;
-    }
-    let cache_value = json!({ "fetched_at": net::now_unix(), "points": points });
+    let ohlc_url = format!(
+        "https://api.coingecko.com/api/v3/coins/{coin_id}/ohlc?vs_currency=usd&days={}",
+        coingecko_ohlc_days(days)
+    );
+    // Sekuensial + retry 429/5xx di net; satu gagal tidak membatalkan lain.
+    let market = net::get_json_with_headers(&market_url, &[]);
+    let ohlc = net::get_json_with_headers(&ohlc_url, &[]);
+    let (response, complete) = combine_price_history(&symbol, days, market, ohlc)?;
+    let cache_value = json!({
+        "fetched_at": net::now_unix(),
+        "complete": complete,
+        "response": response,
+    });
     let _ = app.storage.set_setting(&cache_key, &cache_value.to_string());
-    Ok(json!({ "points": points, "source": "CoinGecko" }))
+    Ok(response)
 }
 
 pub fn portfolio_history(app: &App) -> WalletResult<Value> {
@@ -806,5 +938,87 @@ mod tests {
         assert!(app
             .handle_command(&json!({"cmd": "price_history", "symbol": "BTC", "days": 0}))
             .is_err());
+    }
+
+    #[test]
+    fn price_history_parse_and_partial_failure() {
+        assert_eq!(coingecko_ohlc_days(1), 1);
+        assert_eq!(coingecko_ohlc_days(7), 7);
+        assert_eq!(coingecko_ohlc_days(30), 30);
+        assert_eq!(coingecko_ohlc_days(3), 7);
+        let market = json!({
+            "prices": [[1700000000000i64, 100.0], [1700003600000i64, 101.5]],
+            "total_volumes": [[1700000000000i64, 12345.0], [1700003600000i64, 23456.0]]
+        });
+        let ohlc = json!([[1700000000000i64, 99.0, 102.0, 98.0, 101.0]]);
+        let (response, complete) =
+            combine_price_history("BTC", 7, Ok(market.clone()), Ok(ohlc.clone())).unwrap();
+        assert!(complete);
+        assert_eq!(response["symbol"], "BTC");
+        assert_eq!(response["days"], 7);
+        assert_eq!(response["points"][0]["t"], 1700000000);
+        assert_eq!(response["points"][1]["price"], 101.5);
+        assert_eq!(response["volumes"][0]["volume"], 12345.0);
+        assert_eq!(response["candles"][0]["open"], 99.0);
+        assert_eq!(response["candles"][0]["close"], 101.0);
+
+        // market_chart gagal, ohlc ada: tetap sukses parsial.
+        let (response, complete) = combine_price_history(
+            "BTC",
+            1,
+            Err(WalletError::Network("HTTP 429".into())),
+            Ok(ohlc),
+        )
+        .unwrap();
+        assert!(!complete);
+        assert_eq!(response["candles"].as_array().unwrap().len(), 1);
+        assert_eq!(response["points"].as_array().unwrap().len(), 0);
+
+        // ohlc gagal, market ada: tetap sukses parsial.
+        let (response, complete) = combine_price_history(
+            "BTC",
+            30,
+            Ok(market),
+            Err(WalletError::Network("HTTP 500".into())),
+        )
+        .unwrap();
+        assert!(!complete);
+        assert_eq!(response["points"].as_array().unwrap().len(), 2);
+        assert_eq!(response["volumes"].as_array().unwrap().len(), 2);
+        assert_eq!(response["candles"].as_array().unwrap().len(), 0);
+
+        // Semua gagal: error jujur menyebut kedua sumber.
+        let err = combine_price_history(
+            "BTC",
+            7,
+            Err(WalletError::Network("HTTP 429".into())),
+            Err(WalletError::Network("HTTP 500".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("market_chart"), "{err}");
+        assert!(err.contains("ohlc"), "{err}");
+    }
+
+    #[test]
+    fn approval_invalid_checksum_record_marked_not_fatal() {
+        let app = unlocked_app();
+        let item = ApprovalItem {
+            id: 99,
+            network_id: "polygon".into(),
+            token: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F".into(),
+            token_symbol: "USDT".into(),
+            // Checksum rusak (kapital dibalik dari alamat valid).
+            spender: "0xA5e0829cACed8fFdd4dE3C43696C57f7d7a678FF".into(),
+            spender_label: "Spender tercatat".into(),
+            source: "tercatat",
+        };
+        let value = approval_json(&app, &item);
+        assert!(value["allowance_raw"].is_null());
+        assert!(
+            value["error"].as_str().unwrap().contains("tidak valid"),
+            "{}",
+            value["error"]
+        );
     }
 }

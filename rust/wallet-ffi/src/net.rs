@@ -17,47 +17,249 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .timeout_write(Duration::from_secs(10))
-        .user_agent("NEXORA-Wallet/1.1.0")
+        .user_agent("NEXORA-Wallet/1.1.1")
         .build()
 }
 
-fn http_err(e: ureq::Error) -> WalletError {
-    match e {
-        // Body sengaja dibuang: bisa HTML/JSON mentah dari CDN/RPC.
-        ureq::Error::Status(code, _response) => WalletError::Network(format!(
-            "Server jaringan tidak merespons dengan benar (HTTP {code}). Coba refresh, atau ganti RPC di Pengaturan."
+/// Label server untuk pesan error (tanpa membocorkan header/API key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerKind {
+    Generic,
+    Tron,
+}
+
+/// Kebijakan retry terbatas: total percobaan <= 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPolicy {
+    /// Tanpa retry (default panggilan lama).
+    None,
+    /// Retry HTTP 429 + 5xx (GET / panggilan baca / buat transaksi).
+    RateLimitAndServer,
+    /// Retry hanya 429 (broadcast: 5xx ambigu, transaksi mungkin
+    /// sudah masuk jaringan; 429 berarti permintaan ditolak limiter
+    /// sebelum diproses sehingga aman diulang).
+    RateLimitOnly,
+}
+
+pub const MAX_ATTEMPTS: usize = 3;
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(10);
+
+/// Kegagalan HTTP terstruktur untuk logika retry. Tidak pernah
+/// membawa header request (API key) atau body respons mentah.
+#[derive(Debug)]
+pub struct HttpFailure {
+    pub status: Option<u16>,
+    pub retry_after: Option<Duration>,
+    pub error: WalletError,
+}
+
+fn http_status_error(kind: ServerKind, code: u16) -> WalletError {
+    match (kind, code) {
+        (ServerKind::Tron, 429) => WalletError::Network(
+            "Server TRON (TronGrid) sedang membatasi permintaan (HTTP 429 / rate limit). \
+             Coba lagi beberapa saat lagi, atau tambahkan/periksa API key TronGrid gratis \
+             di Pengaturan agar batas permintaannya lebih tinggi."
+                .into(),
+        ),
+        (ServerKind::Tron, 500..=599) => WalletError::Network(format!(
+            "Server TRON (TronGrid) sedang bermasalah (HTTP {code}). Coba lagi beberapa saat lagi."
         )),
-        ureq::Error::Transport(t) => WalletError::Network(format!(
-            "Koneksi ke server jaringan gagal ({}). Periksa internet, lalu coba lagi.",
-            sanitize_external_error(&t.to_string())
+        (_, 429) => WalletError::Network(
+            "Server membatasi permintaan (HTTP 429 / rate limit). Coba lagi beberapa saat lagi."
+                .into(),
+        ),
+        _ => WalletError::Network(format!(
+            "Server jaringan tidak merespons dengan benar (HTTP {code}). Coba refresh, atau ganti RPC di Pengaturan."
         )),
     }
 }
 
+fn http_failure(kind: ServerKind, e: ureq::Error) -> HttpFailure {
+    match e {
+        // Body sengaja dibuang: bisa HTML/JSON mentah dari CDN/RPC.
+        // Header Retry-After dibaca sebelum body dibuang.
+        ureq::Error::Status(code, response) => {
+            let retry_after = response
+                .header("retry-after")
+                .and_then(|value| parse_retry_after(value, now_unix()));
+            HttpFailure {
+                status: Some(code),
+                retry_after,
+                error: http_status_error(kind, code),
+            }
+        }
+        ureq::Error::Transport(t) => HttpFailure {
+            status: None,
+            retry_after: None,
+            error: WalletError::Network(format!(
+                "Koneksi ke server jaringan gagal ({}). Periksa internet, lalu coba lagi.",
+                sanitize_external_error(&t.to_string())
+            )),
+        },
+    }
+}
+
+/// Parse header Retry-After: detik integer atau HTTP-date (IMF-fixdate).
+pub fn parse_retry_after(value: &str, now_unix_secs: u64) -> Option<Duration> {
+    let trimmed = value.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    // "Wed, 21 Oct 2015 07:28:00 GMT"
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let day: u64 = parts[1].parse().ok()?;
+    let month: u64 = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let time: Vec<&str> = parts[4].split(':').collect();
+    if time.len() != 3 {
+        return None;
+    }
+    let hour: u64 = time[0].parse().ok()?;
+    let minute: u64 = time[1].parse().ok()?;
+    let second: u64 = time[2].parse().ok()?;
+    // days-from-civil (Howard Hinnant), kebalikan iso_from_unix.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let target = days as u64 * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(Duration::from_secs(target.saturating_sub(now_unix_secs)))
+}
+
+/// Jeda sebelum percobaan berikutnya, atau None bila tidak retry.
+/// `failed_attempt` 0-based. Retry-After dihormati dengan cap 10 detik
+/// agar UI tidak menggantung; tanpa header backoff 600ms, 1200ms.
+pub fn retry_delay(
+    policy: RetryPolicy,
+    failed_attempt: usize,
+    status: Option<u16>,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    if failed_attempt + 1 >= MAX_ATTEMPTS {
+        return None;
+    }
+    let code = status?;
+    let retryable = match policy {
+        RetryPolicy::None => false,
+        RetryPolicy::RateLimitOnly => code == 429,
+        RetryPolicy::RateLimitAndServer => code == 429 || (500..=599).contains(&code),
+    };
+    if !retryable {
+        return None;
+    }
+    Some(match retry_after {
+        Some(delay) => delay.min(RETRY_AFTER_CAP),
+        None => Duration::from_millis(600 * (1u64 << failed_attempt)),
+    })
+}
+
+/// Jalankan operasi dengan retry; sleeper bisa diinjeksi untuk test
+/// tanpa jaringan dan tanpa menunggu sungguhan.
+pub fn with_retry<T, F, S>(policy: RetryPolicy, mut op: F, mut sleep: S) -> WalletResult<T>
+where
+    F: FnMut() -> Result<T, HttpFailure>,
+    S: FnMut(Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(failure) => {
+                match retry_delay(policy, attempt, failure.status, failure.retry_after) {
+                    Some(delay) => {
+                        sleep(delay);
+                        attempt += 1;
+                    }
+                    None => return Err(failure.error),
+                }
+            }
+        }
+    }
+}
+
+fn send_json_once(
+    kind: ServerKind,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<Value, HttpFailure> {
+    let mut request = match body {
+        Some(_) => agent().post(url),
+        None => agent().get(url),
+    };
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let response = match body {
+        Some(body) => request.send_json(body.clone()),
+        None => request.call(),
+    }
+    .map_err(|e| http_failure(kind, e))?;
+    response.into_json::<Value>().map_err(|_| HttpFailure {
+        status: None,
+        retry_after: None,
+        error: WalletError::Network(
+            "Respons server jaringan tidak terbaca. Coba refresh.".into(),
+        ),
+    })
+}
+
+fn request_json(
+    kind: ServerKind,
+    policy: RetryPolicy,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> WalletResult<Value> {
+    with_retry(policy, || send_json_once(kind, url, headers, body), std::thread::sleep)
+}
+
 pub fn get_json(url: &str) -> WalletResult<Value> {
-    agent()
-        .get(url)
-        .call()
-        .map_err(http_err)?
-        .into_json::<Value>()
-        .map_err(|_| {
-            WalletError::Network(
-                "Respons server jaringan tidak terbaca. Coba refresh.".into(),
-            )
-        })
+    request_json(ServerKind::Generic, RetryPolicy::None, url, &[], None)
+}
+
+/// GET dengan header opsional + retry 429/5xx (mis. CoinGecko).
+pub fn get_json_with_headers(url: &str, headers: &[(&str, &str)]) -> WalletResult<Value> {
+    request_json(
+        ServerKind::Generic,
+        RetryPolicy::RateLimitAndServer,
+        url,
+        headers,
+        None,
+    )
 }
 
 pub fn post_json(url: &str, body: &Value) -> WalletResult<Value> {
-    agent()
-        .post(url)
-        .send_json(body.clone())
-        .map_err(http_err)?
-        .into_json::<Value>()
-        .map_err(|_| {
-            WalletError::Network(
-                "Respons server jaringan tidak terbaca. Coba refresh.".into(),
-            )
-        })
+    request_json(ServerKind::Generic, RetryPolicy::None, url, &[], Some(body))
+}
+
+/// POST dengan header opsional + retry 429/5xx.
+#[allow(dead_code)]
+pub fn post_json_with_headers(
+    url: &str,
+    body: &Value,
+    headers: &[(&str, &str)],
+) -> WalletResult<Value> {
+    request_json(
+        ServerKind::Generic,
+        RetryPolicy::RateLimitAndServer,
+        url,
+        headers,
+        Some(body),
+    )
 }
 
 pub fn post_text(url: &str, body: &str) -> WalletResult<String> {
@@ -65,13 +267,107 @@ pub fn post_text(url: &str, body: &str) -> WalletResult<String> {
         .post(url)
         .set("Content-Type", "text/plain")
         .send_string(body)
-        .map_err(http_err)?
+        .map_err(|e| http_failure(ServerKind::Generic, e).error)?
         .into_string()
         .map_err(|_| {
             WalletError::Network(
                 "Respons server jaringan tidak terbaca. Coba refresh.".into(),
             )
         })
+}
+
+// ------------------------------------------------------------ TronGrid
+
+/// Host dari URL (lowercase, tanpa port/path).
+pub fn url_host(url: &str) -> Option<String> {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()?
+        .split('@')
+        .last()?
+        .split(':')
+        .next()?
+        .trim()
+        .to_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// API key TronGrid hanya boleh dikirim ke api.trongrid.io atau base
+/// TRON utama yang dikonfigurasi pengguna sendiri — tidak pernah ke
+/// endpoint fallback/asing, dan tidak pernah di-log.
+pub fn tron_api_key_allowed(url: &str, is_configured_primary: bool) -> bool {
+    is_configured_primary || url_host(url).as_deref() == Some("api.trongrid.io")
+}
+
+fn tron_request_path_urls(
+    bases: &[String],
+    path: &str,
+    body: Option<&Value>,
+    api_key: Option<&str>,
+    policy: RetryPolicy,
+) -> WalletResult<Value> {
+    let mut last_err: Option<WalletError> = None;
+    for (index, base) in bases.iter().enumerate() {
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let key = api_key.map(|k| k.trim()).filter(|k| !k.is_empty());
+        let headers: Vec<(&str, &str)> = match key {
+            Some(key) if tron_api_key_allowed(&url, index == 0) => {
+                vec![("TRON-PRO-API-KEY", key)]
+            }
+            _ => vec![],
+        };
+        match request_json(ServerKind::Tron, policy, &url, &headers, body) {
+            Ok(value) => return Ok(value),
+            Err(e @ WalletError::Network(_)) => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        WalletError::Network(
+            "Server TRON tidak bisa dihubungi. Periksa internet, lalu coba lagi.".into(),
+        )
+    }))
+}
+
+/// GET TronGrid {base}{path} dengan header API key (bila ada) +
+/// retry 429/5xx terbatas.
+pub fn tron_get_json_path_urls(
+    bases: &[String],
+    path: &str,
+    api_key: Option<&str>,
+) -> WalletResult<Value> {
+    tron_request_path_urls(bases, path, None, api_key, RetryPolicy::RateLimitAndServer)
+}
+
+/// POST TronGrid dengan header API key + retry 429/5xx terbatas.
+pub fn tron_post_json_path_urls(
+    bases: &[String],
+    path: &str,
+    body: &Value,
+    api_key: Option<&str>,
+) -> WalletResult<Value> {
+    tron_request_path_urls(
+        bases,
+        path,
+        Some(body),
+        api_key,
+        RetryPolicy::RateLimitAndServer,
+    )
+}
+
+/// Broadcast TronGrid: header API key + retry hanya 429 (5xx ambigu).
+pub fn tron_broadcast_json_path_urls(
+    bases: &[String],
+    path: &str,
+    body: &Value,
+    api_key: Option<&str>,
+) -> WalletResult<Value> {
+    tron_request_path_urls(bases, path, Some(body), api_key, RetryPolicy::RateLimitOnly)
 }
 
 /// Coba tiap URL berurutan; hanya kegagalan jaringan (HTTP/timeout/
@@ -94,6 +390,7 @@ where
     }))
 }
 
+#[allow(dead_code)]
 pub fn get_json_urls(urls: &[String]) -> WalletResult<Value> {
     try_urls(urls, get_json)
 }
@@ -109,6 +406,7 @@ pub fn post_text_path_urls(bases: &[String], path: &str, body: &str) -> WalletRe
     })
 }
 
+#[allow(dead_code)]
 pub fn post_json_path_urls(bases: &[String], path: &str, body: &Value) -> WalletResult<Value> {
     try_urls(bases, |base| {
         post_json(&format!("{}{}", base.trim_end_matches('/'), path), body)
@@ -213,6 +511,37 @@ pub fn iso_from_unix(secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Parse ISO-8601 UTC "2026-12-29T01:31:32Z" -> detik epoch.
+pub fn unix_from_iso(text: &str) -> Option<u64> {
+    let text = text.trim().trim_end_matches('Z');
+    let (date, time) = text.split_once('T')?;
+    let date_parts: Vec<&str> = date.split('-').collect();
+    let time_parts: Vec<&str> = time.split(':').collect();
+    if date_parts.len() != 3 || time_parts.len() != 3 {
+        return None;
+    }
+    let year: i64 = date_parts[0].parse().ok()?;
+    let month: u64 = date_parts[1].parse().ok()?;
+    let day: u64 = date_parts[2].parse().ok()?;
+    let hour: u64 = time_parts[0].parse().ok()?;
+    let minute: u64 = time_parts[1].parse().ok()?;
+    let second: u64 = time_parts[2].parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 pub fn now_iso() -> String {
@@ -364,5 +693,109 @@ mod tests {
             "message: API key disabled, reason: tenant disabled"
         ));
         assert!(!rpc_error_is_endpoint_failure("execution reverted: insufficient"));
+    }
+
+    #[test]
+    fn retry_delay_policy_backoff_and_cap() {
+        // 429/5xx retry, 4xx lain tidak, percobaan total <= 3.
+        assert_eq!(
+            retry_delay(RetryPolicy::RateLimitAndServer, 0, Some(429), None),
+            Some(Duration::from_millis(600))
+        );
+        assert_eq!(
+            retry_delay(RetryPolicy::RateLimitAndServer, 1, Some(503), None),
+            Some(Duration::from_millis(1200))
+        );
+        assert_eq!(retry_delay(RetryPolicy::RateLimitAndServer, 2, Some(429), None), None);
+        assert_eq!(retry_delay(RetryPolicy::RateLimitAndServer, 0, Some(404), None), None);
+        assert_eq!(retry_delay(RetryPolicy::None, 0, Some(429), None), None);
+        // Broadcast: hanya 429.
+        assert!(retry_delay(RetryPolicy::RateLimitOnly, 0, Some(429), None).is_some());
+        assert_eq!(retry_delay(RetryPolicy::RateLimitOnly, 0, Some(500), None), None);
+        // Retry-After dihormati tapi di-cap 10 detik.
+        assert_eq!(
+            retry_delay(RetryPolicy::RateLimitAndServer, 0, Some(429), Some(Duration::from_secs(3))),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            retry_delay(RetryPolicy::RateLimitAndServer, 0, Some(429), Some(Duration::from_secs(120))),
+            Some(Duration::from_secs(10))
+        );
+        // Error transport (tanpa status) tidak di-retry membabi buta.
+        assert_eq!(retry_delay(RetryPolicy::RateLimitAndServer, 0, None, None), None);
+    }
+
+    #[test]
+    fn retry_after_parsing_seconds_and_http_date() {
+        assert_eq!(parse_retry_after("5", 1000), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 0 ", 1000), Some(Duration::from_secs(0)));
+        // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_470),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_480),
+            Some(Duration::from_secs(0))
+        );
+        assert_eq!(parse_retry_after("besok", 1000), None);
+    }
+
+    #[test]
+    fn with_retry_recovers_and_stops_at_three_attempts() {
+        let attempts = RefCell::new(0usize);
+        let sleeps = RefCell::new(Vec::new());
+        let result = with_retry(
+            RetryPolicy::RateLimitAndServer,
+            || {
+                *attempts.borrow_mut() += 1;
+                if *attempts.borrow() < 3 {
+                    Err(HttpFailure {
+                        status: Some(429),
+                        retry_after: Some(Duration::from_secs(2)),
+                        error: http_status_error(ServerKind::Tron, 429),
+                    })
+                } else {
+                    Ok(42)
+                }
+            },
+            |delay| sleeps.borrow_mut().push(delay),
+        );
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(*attempts.borrow(), 3);
+        assert_eq!(*sleeps.borrow(), vec![Duration::from_secs(2), Duration::from_secs(2)]);
+
+        // Selalu 429: berhenti di 3 percobaan dengan error spesifik TRON.
+        let attempts = RefCell::new(0usize);
+        let result: WalletResult<i32> = with_retry(
+            RetryPolicy::RateLimitAndServer,
+            || {
+                *attempts.borrow_mut() += 1;
+                Err(HttpFailure {
+                    status: Some(429),
+                    retry_after: None,
+                    error: http_status_error(ServerKind::Tron, 429),
+                })
+            },
+            |_| {},
+        );
+        assert_eq!(*attempts.borrow(), 3);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("Server TRON"), "{message}");
+        assert!(message.contains("429"), "{message}");
+        assert!(message.contains("API key"), "{message}");
+    }
+
+    #[test]
+    fn tron_api_key_only_to_trongrid_or_configured_primary() {
+        assert!(tron_api_key_allowed("https://api.trongrid.io/v1/accounts/TX", false));
+        assert!(tron_api_key_allowed("https://api.trongrid.io:443/wallet/x", false));
+        // Base custom pilihan pengguna (primary) boleh.
+        assert!(tron_api_key_allowed("https://tron-node.saya.example/wallet/x", true));
+        // Endpoint asing/fallback tidak pernah menerima key.
+        assert!(!tron_api_key_allowed("https://api.tronstack.io/v1/accounts/TX", false));
+        assert!(!tron_api_key_allowed("https://tron-rpc.publicnode.com", false));
+        assert!(!tron_api_key_allowed("https://api.trongrid.io.evil.example/v1", false));
+        assert_eq!(url_host("https://api.trongrid.io/v1").as_deref(), Some("api.trongrid.io"));
     }
 }

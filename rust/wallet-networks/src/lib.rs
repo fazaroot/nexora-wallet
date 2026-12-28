@@ -236,9 +236,15 @@ pub fn is_testnet(id: &str) -> bool {
 }
 
 /// Kontrak DEX V2 per jaringan EVM mainnet (swap Phase 5).
-/// Router PancakeSwap V2 BSC dan Uniswap V2 Ethereum adalah alamat
-/// resmi yang dikenal publik; QuickSwap V2 Polygon router
-/// 0xa5E0829CaCEd8fF1959a144Ba716BD959F9668b8.
+/// Audit on-chain 2026-12-29 (parent): PancakeSwap factory
+/// 0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73 (WBNB 18 desimal,
+/// USDT 18 desimal); Uniswap factory
+/// 0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f (WETH 18, USDT 6);
+/// QuickSwap router 0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff,
+/// factory 0x5757371414417b8C6CAad45baef941abc7d3ab32 (WPOL 18,
+/// USDT Polygon simbol on-chain "USDT0" 6 desimal; nama registry
+/// KNOWN_TOKENS tetap Tether USD (Polygon)).
+/// Semua alamat di bawah wajib checksum EIP-55 valid (unit test).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexConfig {
     pub network_id: &'static str,
@@ -272,10 +278,10 @@ pub const DEX_CONFIGS: &[DexConfig] = &[
     DexConfig {
         network_id: "polygon",
         dex_name: "QuickSwap V2",
-        router: "0xa5E0829CaCEd8fF1959a144Ba716BD959F9668b8",
+        router: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
         factory: "0x5757371414417b8C6CAad45bAeF941aBc7d3Ab32",
         wrapped_native: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
-        wrapped_symbol: "WMATIC",
+        wrapped_symbol: "WPOL",
         usdt: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
     },
 ];
@@ -311,6 +317,13 @@ pub fn fallback_rpc_urls(id: &str) -> &'static [&'static str] {
             "https://bsc-testnet-rpc.publicnode.com",
             "https://bsc-testnet.drpc.org",
         ],
+        // TRON sengaja TANPA fallback: probe 2026-12-29 menunjukkan
+        // api.tronstack.io /v1 404 + deprecated (shutdown 2026-12-31)
+        // dan tron-rpc.publicnode.com tidak cocok untuk API TronGrid.
+        // Ketahanan TRON = retry 429/5xx + cache + API key opsional,
+        // bukan endpoint rusak. Jangan tambahkan fallback TRON tanpa
+        // verifikasi live endpoint /v1 + /wallet.
+        "tron" => &[],
         _ => &[],
     }
 }
@@ -377,5 +390,113 @@ mod rpc_tests {
         // RPC custom pilihan pengguna tidak diubah.
         assert_eq!(migrated_rpc_url("ethereum", "https://rpc.saya.example"), None);
         assert_eq!(migrated_rpc_url("bnb", "https://eth.llamarpc.com"), None);
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+    use sha3::{Digest, Keccak256};
+
+    /// EIP-55 checksum dari alamat lowercase, diimplementasikan di
+    /// test (sha3 dev-dep) agar wallet-networks tidak bergantung ke
+    /// wallet-evm. Ini penjaga regresi alamat bawaan salah ketik /
+    /// salah kapital seperti router QuickSwap lama.
+    fn eip55_checksum(address: &str) -> String {
+        let lower = address
+            .strip_prefix("0x")
+            .unwrap_or(address)
+            .to_lowercase();
+        assert_eq!(lower.len(), 40, "alamat bukan 40 hex: {address}");
+        assert!(
+            lower.chars().all(|c| c.is_ascii_hexdigit()),
+            "alamat non-hex: {address}"
+        );
+        let hash = Keccak256::digest(lower.as_bytes());
+        let mut out = String::from("0x");
+        for (i, c) in lower.chars().enumerate() {
+            let nibble = if i % 2 == 0 {
+                hash[i / 2] >> 4
+            } else {
+                hash[i / 2] & 0x0f
+            };
+            if c.is_ascii_alphabetic() && nibble >= 8 {
+                out.push(c.to_ascii_uppercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn all_builtin_evm_addresses_have_valid_eip55_checksum() {
+        let mut checked = 0usize;
+        for token in KNOWN_TOKENS {
+            assert_eq!(
+                token.contract_address,
+                eip55_checksum(token.contract_address),
+                "KNOWN_TOKENS {} {} checksum tidak valid",
+                token.network_id,
+                token.symbol
+            );
+            checked += 1;
+        }
+        for dex in DEX_CONFIGS {
+            for (label, address) in [
+                ("router", dex.router),
+                ("factory", dex.factory),
+                ("wrapped_native", dex.wrapped_native),
+                ("usdt", dex.usdt),
+            ] {
+                assert_eq!(
+                    address,
+                    eip55_checksum(address),
+                    "DEX {} {label} checksum tidak valid",
+                    dex.dex_name
+                );
+                checked += 1;
+            }
+        }
+        // 3 token dikenal + 3 DEX x 4 alamat.
+        assert_eq!(checked, 15);
+    }
+
+    #[test]
+    fn dex_registry_matches_onchain_audit() {
+        let polygon = dex_for_network("polygon").unwrap();
+        assert_eq!(
+            polygon.router,
+            "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff"
+        );
+        assert_eq!(polygon.wrapped_symbol, "WPOL");
+        // USDT DEX harus sama dengan registry token dikenal jaringan itu.
+        for dex in DEX_CONFIGS {
+            let known = KNOWN_TOKENS
+                .iter()
+                .find(|t| t.network_id == dex.network_id)
+                .unwrap();
+            assert_eq!(dex.usdt, known.contract_address, "{}", dex.network_id);
+        }
+        // Desimal hasil audit on-chain.
+        let decimals = |network: &str| {
+            KNOWN_TOKENS
+                .iter()
+                .find(|t| t.network_id == network)
+                .unwrap()
+                .decimals
+        };
+        assert_eq!(decimals("bnb"), 18);
+        assert_eq!(decimals("ethereum"), 6);
+        assert_eq!(decimals("polygon"), 6);
+    }
+
+    #[test]
+    fn tron_has_no_broken_fallback() {
+        assert!(fallback_rpc_urls("tron").is_empty());
+        assert_eq!(
+            network_by_id("tron").unwrap().default_rpc_url,
+            Some("https://api.trongrid.io")
+        );
     }
 }

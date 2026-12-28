@@ -135,11 +135,27 @@ fn usd_value(
 // ------------------------------------------------------------ EVM helpers
 
 pub(crate) fn evm_call(rpc: &[String], to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
-    let result = net::json_rpc_urls(
-        rpc,
-        "eth_call",
-        json!([{ "to": to, "data": format!("0x{}", hex::encode(data)) }, "latest"]),
-    )?;
+    evm_call_from_value(rpc, None, to, U256::ZERO, data)
+}
+
+/// eth_call dengan from+value (simulasi Signing Guard, tanpa state
+/// override). Revert muncul sebagai error InvalidInput berisi alasan.
+pub(crate) fn evm_call_from_value(
+    rpc: &[String],
+    from: Option<&str>,
+    to: &str,
+    value: U256,
+    data: &[u8],
+) -> WalletResult<Vec<u8>> {
+    let mut call = json!({
+        "to": to,
+        "value": format!("0x{value:x}"),
+        "data": format!("0x{}", hex::encode(data)),
+    });
+    if let Some(from) = from {
+        call["from"] = json!(from);
+    }
+    let result = net::json_rpc_urls(rpc, "eth_call", json!([call, "latest"]))?;
     let text = result
         .as_str()
         .ok_or_else(|| WalletError::InvalidInput("eth_call result bukan string".into()))?;
@@ -423,6 +439,27 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
         ));
     }
 
+    // Observasi saldo untuk deteksi aktivitas tidak biasa (saldo
+    // keluar besar tanpa tx lokal). Hanya aset yang berhasil dibaca.
+    if let Ok(wallet_id) = app.session_wallet_id() {
+        for asset in &assets {
+            let value = &asset.value;
+            if value["error"].is_string() {
+                continue;
+            }
+            if let (Some(network_id), Some(symbol), Some(balance_raw)) = (
+                value["network_id"].as_str(),
+                value["symbol"].as_str(),
+                value["balance_raw"].as_str(),
+            ) {
+                let decimals = value["decimals"].as_u64().unwrap_or(18) as u8;
+                let contract = value["contract_address"].as_str();
+                let _ = app.observe_balance(
+                    wallet_id, network_id, symbol, decimals, balance_raw, contract,
+                );
+            }
+        }
+    }
     let any_usd = assets.iter().any(|a| a.usd.is_some());
     let total_usd: Option<f64> = if any_usd {
         Some(assets.iter().filter_map(|a| a.usd).sum())
@@ -455,6 +492,7 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
         "stale": false,
         "partial": failed_count > 0,
         "failed_count": failed_count,
+        "unusual_activity": app.unusual_activity_json(),
     }))
 }
 
@@ -481,12 +519,8 @@ pub(crate) fn fetch_native_balance(app: &App, network_id: &str, address: &str) -
             Ok(lamports.to_string())
         }
         "tron" => {
-            // TronGrid publik tanpa API key (rate limit berlaku).
-            let bases = app.rpc_urls(network_id)?;
-            let info = net::get_json_path_urls(
-                &bases,
-                &format!("/v1/accounts/{address}"),
-            )?;
+            // TronGrid dengan header API key opsional + retry 429/5xx.
+            let info = app.tron_get_json(&format!("/v1/accounts/{address}"))?;
             let balance = info
                 .get("data")
                 .and_then(|d| d.as_array())
@@ -856,9 +890,7 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
                 .parse()
                 .map_err(|_| WalletError::InvalidInput("jumlah terlalu besar".into()))?;
             // TronGrid membuat transaksi unsigned; signing lokal di sini.
-            let tron_bases = app.rpc_urls("tron")?;
-            let created = net::post_json_path_urls(
-                &tron_bases,
+            let created = app.tron_post_json(
                 "/wallet/createtransaction",
                 &json!({
                     "owner_address": from,
@@ -880,11 +912,8 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             let signature = wallet_tron::sign_tx_id(&seed, tx_id)?;
             let mut signed = created.clone();
             signed["signature"] = json!([signature]);
-            let broadcast = net::post_json_path_urls(
-                &tron_bases,
-                "/wallet/broadcasttransaction",
-                &signed,
-            )?;
+            let broadcast =
+                app.tron_broadcast_json("/wallet/broadcasttransaction", &signed)?;
             let success = broadcast
                 .get("result")
                 .and_then(|v| v.as_bool())
@@ -924,12 +953,17 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
         }
     };
 
-    app.record_transaction(
+    app.record_transaction_detailed(
         &params.network_id,
         &tx_hash,
         "out",
         format!("{} {}", format_units(&amount_raw, decimals), symbol),
         fee_display,
+        &from,
+        &to,
+        &amount_raw,
+        &symbol,
+        Some(decimals),
     )?;
 
     Ok(json!({
@@ -947,11 +981,42 @@ pub fn get_history(app: &App, refresh: bool) -> WalletResult<Value> {
     if refresh {
         refresh_history(app, &seed, wallet_id);
     }
+    // Alamat dikenal untuk filter dust: kontak wallet ini + alamat
+    // sendiri semua jaringan. Pengirim di luar itu = tak dikenal.
+    let mut known_addresses: Vec<String> = app
+        .addresses_for_seed(&seed)
+        .map(|list| list.into_iter().map(|a| a.address).collect())
+        .unwrap_or_default();
+    if let Ok(contacts) = app.storage.list_contacts(wallet_id) {
+        known_addresses.extend(contacts.into_iter().map(|c| c.address));
+    }
     let transactions: Vec<Value> = app
         .storage
         .list_transactions(wallet_id, 100)?
         .into_iter()
         .map(|tx| {
+            // Dust hanya ditandai bila riwayat memuat from + amount_raw;
+            // riwayat lokal tanpa from tidak dikarang pengirimnya.
+            let decimals = tx.asset_decimals.unwrap_or_else(|| {
+                wallet_networks::network_by_id(&tx.network)
+                    .map(|n| n.decimals)
+                    .unwrap_or(18)
+            });
+            let symbol = if tx.asset_symbol.is_empty() {
+                wallet_networks::network_by_id(&tx.network)
+                    .map(|n| n.symbol.to_string())
+                    .unwrap_or_default()
+            } else {
+                tx.asset_symbol.clone()
+            };
+            let dust = wallet_security::activity::classify_dust(
+                &symbol,
+                decimals,
+                &tx.direction,
+                if tx.amount_raw.is_empty() { None } else { Some(tx.amount_raw.as_str()) },
+                if tx.from_address.is_empty() { None } else { Some(tx.from_address.as_str()) },
+                &known_addresses,
+            );
             json!({
                 "id": tx.id,
                 "network_id": tx.network,
@@ -962,6 +1027,18 @@ pub fn get_history(app: &App, refresh: bool) -> WalletResult<Value> {
                 "status": tx.status,
                 "created_at": tx.created_at,
                 "explorer_url": explorer_tx_url(&tx.network, &tx.tx_hash),
+                "from_address": if tx.from_address.is_empty() {
+                    Value::Null
+                } else {
+                    json!(tx.from_address)
+                },
+                "to_address": if tx.to_address.is_empty() {
+                    Value::Null
+                } else {
+                    json!(tx.to_address)
+                },
+                "is_dust": dust.is_dust,
+                "spam_label": dust.spam_label,
             })
         })
         .collect();
@@ -975,7 +1052,131 @@ pub fn get_history(app: &App, refresh: bool) -> WalletResult<Value> {
         "wallet_id": wallet_id,
         "wallet_name": wallet_name,
         "transactions": transactions,
+        "unusual_activity": app.unusual_activity_json(),
     }))
+}
+
+/// Detail riwayat hasil parse API: (direction, from, to, amount_raw).
+pub(crate) type HistoryDetail = (String, String, String, String);
+
+/// Parse tx UTXO mempool.space: arah + pengirim + jumlah dari vin/vout.
+pub(crate) fn parse_utxo_history_tx(item: &Value, own_address: &str) -> Option<HistoryDetail> {
+    let vin = item.get("vin")?.as_array()?;
+    let vout = item.get("vout")?.as_array()?;
+    let mut from_own = false;
+    let mut first_sender = String::new();
+    for input in vin {
+        if let Some(prevout) = input.get("prevout") {
+            if let Some(address) = prevout.get("scriptpubkey_address").and_then(|v| v.as_str()) {
+                if address == own_address {
+                    from_own = true;
+                } else if first_sender.is_empty() {
+                    first_sender = address.to_string();
+                }
+            }
+        }
+    }
+    let mut received: u64 = 0;
+    let mut sent_to_others: u64 = 0;
+    let mut first_recipient = String::new();
+    for output in vout {
+        let address = output
+            .get("scriptpubkey_address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let value = output.get("value").and_then(|v| v.as_u64()).unwrap_or(0);
+        if address == own_address {
+            received += value;
+        } else {
+            sent_to_others += value;
+            if first_recipient.is_empty() && !address.is_empty() {
+                first_recipient = address.to_string();
+            }
+        }
+    }
+    if from_own {
+        Some((
+            "out".into(),
+            own_address.to_string(),
+            first_recipient,
+            sent_to_others.to_string(),
+        ))
+    } else if received > 0 {
+        Some(("in".into(), first_sender, own_address.to_string(), received.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Parse tx TRON native dari TronGrid /v1/accounts/{addr}/transactions.
+/// Hanya TransferContract yang punya from/to/amount jelas.
+pub(crate) fn parse_tron_history_tx(item: &Value, own_address: &str) -> Option<HistoryDetail> {
+    let contract = item
+        .get("raw_data")?
+        .get("contract")?
+        .as_array()?
+        .first()?;
+    if contract.get("type").and_then(|v| v.as_str()) != Some("TransferContract") {
+        return None;
+    }
+    let value = contract.get("parameter")?.get("value")?;
+    let owner = value.get("owner_address")?.as_str()?;
+    let to = value.get("to_address")?.as_str()?;
+    let amount = value
+        .get("amount")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.to_string()))
+        })?;
+    let direction = if owner == own_address {
+        "out"
+    } else if to == own_address {
+        "in"
+    } else {
+        return None;
+    };
+    Some((direction.into(), owner.to_string(), to.to_string(), amount))
+}
+
+/// Parse tx TRC-20 dari TronGrid /transactions/trc20:
+/// (direction, from, to, amount_raw, symbol, decimals).
+pub(crate) fn parse_trc20_history_tx(
+    item: &Value,
+    own_address: &str,
+) -> Option<(String, String, String, String, String, u8)> {
+    let from = item.get("from")?.as_str()?;
+    let to = item.get("to")?.as_str()?;
+    let amount = item.get("value").and_then(|v| {
+        v.as_str()
+            .map(|s| s.to_string())
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    })?;
+    let token_info = item.get("token_info").cloned().unwrap_or(json!({}));
+    let symbol = token_info
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("TRC20")
+        .to_string();
+    let decimals = token_info
+        .get("decimals")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(6) as u8;
+    let direction = if from == own_address {
+        "out"
+    } else if to == own_address {
+        "in"
+    } else {
+        return None;
+    };
+    Some((
+        direction.into(),
+        from.to_string(),
+        to.to_string(),
+        amount,
+        symbol,
+        decimals,
+    ))
 }
 
 /// Perbarui status dari jaringan. Kegagalan per jaringan diabaikan
@@ -998,7 +1199,7 @@ fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
             }
         }
     }
-    // 2) Riwayat BTC/LTC dari API publik.
+    // 2) Riwayat BTC/LTC dari API publik (dengan from+amount untuk dust).
     for network_id in ["bitcoin", "litecoin"] {
         if let (Ok(address), Ok(base)) = (
             app.address_for_network(seed, network_id),
@@ -1018,18 +1219,47 @@ fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
                             .unwrap_or(false);
                         let fee = item.get("fee").and_then(|v| v.as_u64()).unwrap_or(0);
                         let symbol = if network_id == "bitcoin" { "BTC" } else { "LTC" };
+                        let created_at = item
+                            .get("status")
+                            .and_then(|s| s.get("block_time"))
+                            .and_then(|v| v.as_u64())
+                            .map(net::iso_from_unix)
+                            .unwrap_or_else(net::now_iso);
+                        let detail = parse_utxo_history_tx(item, &address);
+                        let (direction, from, to, amount_raw, amount) = match detail {
+                            Some((direction, from, to, amount_raw)) => {
+                                let amount = format!(
+                                    "{} {}",
+                                    format_units(&amount_raw, 8),
+                                    symbol
+                                );
+                                (direction, from, to, amount_raw, amount)
+                            }
+                            None => (
+                                "chain".to_string(),
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                format!("lihat explorer ({symbol})"),
+                            ),
+                        };
                         let _ = app.storage.upsert_transaction(
                             &wallet_storage::TransactionRecord {
-                                id: 0,
                                 wallet_id: Some(wallet_id),
                                 network: network_id.to_string(),
                                 tx_hash: txid.to_string(),
-                                direction: "chain".to_string(),
-                                amount: format!("lihat explorer ({symbol})"),
+                                direction,
+                                amount,
                                 fee: format!("{} {}", format_units(&fee.to_string(), 8), symbol),
                                 status: if confirmed { "confirmed" } else { "pending" }
                                     .to_string(),
-                                created_at: net::now_iso(),
+                                created_at,
+                                from_address: from,
+                                to_address: to,
+                                amount_raw,
+                                asset_symbol: symbol.to_string(),
+                                asset_decimals: Some(8),
+                                ..Default::default()
                             },
                         );
                     }
@@ -1037,7 +1267,8 @@ fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
             }
         }
     }
-    // 3) Solana signatures.
+    // 3) Solana signatures. Tanpa getTransaction per signature, from/
+    // amount tidak diketahui — tidak dikarang, dust tidak ditandai.
     if let (Ok(address), Ok(rpc)) = (
         app.address_for_network(seed, "solana"),
         app.rpc_urls("solana"),
@@ -1055,9 +1286,13 @@ fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
                         continue;
                     }
                     let failed = item.get("err").map(|e| !e.is_null()).unwrap_or(false);
+                    let created_at = item
+                        .get("blockTime")
+                        .and_then(|v| v.as_u64())
+                        .map(net::iso_from_unix)
+                        .unwrap_or_else(net::now_iso);
                     let _ = app.storage.upsert_transaction(
                         &wallet_storage::TransactionRecord {
-                            id: 0,
                             wallet_id: Some(wallet_id),
                             network: "solana".to_string(),
                             tx_hash: signature.to_string(),
@@ -1065,39 +1300,111 @@ fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
                             amount: "lihat explorer (SOL)".to_string(),
                             fee: "-".to_string(),
                             status: if failed { "failed" } else { "confirmed" }.to_string(),
-                            created_at: net::now_iso(),
+                            created_at,
+                            ..Default::default()
                         },
                     );
                 }
             }
         }
     }
-    // 4) TRON dari TronGrid.
-    if let (Ok(address), Ok(bases)) = (
-        app.address_for_network(seed, "tron"),
-        app.rpc_urls("tron"),
-    ) {
-        if let Ok(info) = net::get_json_path_urls(
-            &bases,
-            &format!("/v1/accounts/{address}/transactions?limit=25"),
-        ) {
+    // 4) TRON native + TRC-20 dari TronGrid (header API key + retry).
+    if let Ok(address) = app.address_for_network(seed, "tron") {
+        if let Ok(info) =
+            app.tron_get_json(&format!("/v1/accounts/{address}/transactions?limit=25"))
+        {
             if let Some(array) = info.get("data").and_then(|d| d.as_array()) {
                 for item in array {
                     let txid = item.get("txID").and_then(|v| v.as_str()).unwrap_or("");
                     if txid.is_empty() {
                         continue;
                     }
+                    let created_at = item
+                        .get("block_timestamp")
+                        .and_then(|v| v.as_u64())
+                        .map(|ms| net::iso_from_unix(ms / 1000))
+                        .unwrap_or_else(net::now_iso);
+                    let detail = parse_tron_history_tx(item, &address);
+                    let (direction, from, to, amount_raw, amount) = match detail {
+                        Some((direction, from, to, amount_raw)) => {
+                            let amount =
+                                format!("{} TRX", format_units(&amount_raw, 6));
+                            (direction, from, to, amount_raw, amount)
+                        }
+                        None => (
+                            "chain".to_string(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "lihat explorer (TRX)".to_string(),
+                        ),
+                    };
                     let _ = app.storage.upsert_transaction(
                         &wallet_storage::TransactionRecord {
-                            id: 0,
                             wallet_id: Some(wallet_id),
                             network: "tron".to_string(),
                             tx_hash: txid.to_string(),
-                            direction: "chain".to_string(),
-                            amount: "lihat explorer (TRX)".to_string(),
+                            direction,
+                            amount,
                             fee: "-".to_string(),
                             status: "confirmed".to_string(),
-                            created_at: net::now_iso(),
+                            created_at,
+                            from_address: from,
+                            to_address: to,
+                            amount_raw,
+                            asset_symbol: "TRX".to_string(),
+                            asset_decimals: Some(6),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        // TRC-20 (termasuk dust USDT dari pengirim tak dikenal).
+        if let Ok(info) = app.tron_get_json(&format!(
+            "/v1/accounts/{address}/transactions/trc20?limit=25"
+        )) {
+            if let Some(array) = info.get("data").and_then(|d| d.as_array()) {
+                for item in array {
+                    let txid = item
+                        .get("transaction_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if txid.is_empty() {
+                        continue;
+                    }
+                    let Some((direction, from, to, amount_raw, symbol, decimals)) =
+                        parse_trc20_history_tx(item, &address)
+                    else {
+                        continue;
+                    };
+                    let created_at = item
+                        .get("block_timestamp")
+                        .and_then(|v| v.as_u64())
+                        .map(|ms| net::iso_from_unix(ms / 1000))
+                        .unwrap_or_else(net::now_iso);
+                    let _ = app.storage.upsert_transaction(
+                        &wallet_storage::TransactionRecord {
+                            wallet_id: Some(wallet_id),
+                            network: "tron".to_string(),
+                            // Suffix kontrak agar tidak bentrok dengan
+                            // catatan native tx yang sama.
+                            tx_hash: txid.to_string(),
+                            direction,
+                            amount: format!(
+                                "{} {}",
+                                format_units(&amount_raw, decimals),
+                                symbol
+                            ),
+                            fee: "-".to_string(),
+                            status: "confirmed".to_string(),
+                            created_at,
+                            from_address: from,
+                            to_address: to,
+                            amount_raw,
+                            asset_symbol: symbol,
+                            asset_decimals: Some(decimals),
+                            ..Default::default()
                         },
                     );
                 }
@@ -1784,3 +2091,82 @@ pub fn network_fee_summary(app: &App, network_id: &str) -> WalletResult<Value> {
 
 #[allow(dead_code)]
 fn _unused(_: Zeroizing<[u8; 64]>) {}
+
+#[cfg(test)]
+mod history_parser_tests {
+    use super::*;
+
+    #[test]
+    fn utxo_history_parse_in_and_out() {
+        let own = "bc1qown";
+        let incoming = json!({
+            "vin": [{ "prevout": { "scriptpubkey_address": "bc1qasing", "value": 2000 } }],
+            "vout": [
+                { "scriptpubkey_address": own, "value": 500 },
+                { "scriptpubkey_address": "bc1qasing", "value": 1400 }
+            ]
+        });
+        let (direction, from, _to, amount) =
+            parse_utxo_history_tx(&incoming, own).unwrap();
+        assert_eq!(direction, "in");
+        assert_eq!(from, "bc1qasing");
+        assert_eq!(amount, "500");
+        // 500 sat dari asing = dust BTC.
+        assert!(wallet_security::activity::classify_dust(
+            "BTC", 8, &direction, Some(&amount), Some(&from), &[]
+        )
+        .is_dust);
+
+        let outgoing = json!({
+            "vin": [{ "prevout": { "scriptpubkey_address": own, "value": 100000 } }],
+            "vout": [
+                { "scriptpubkey_address": "bc1qtujuan", "value": 90000 },
+                { "scriptpubkey_address": own, "value": 9000 }
+            ]
+        });
+        let (direction, from, to, amount) =
+            parse_utxo_history_tx(&outgoing, own).unwrap();
+        assert_eq!((direction.as_str(), from.as_str(), to.as_str(), amount.as_str()),
+                   ("out", own, "bc1qtujuan", "90000"));
+    }
+
+    #[test]
+    fn tron_and_trc20_history_parse() {
+        let own = "TSaya";
+        let native = json!({
+            "raw_data": { "contract": [{
+                "type": "TransferContract",
+                "parameter": { "value": {
+                    "owner_address": "TAsing", "to_address": own, "amount": 1000
+                }}
+            }]}
+        });
+        let (direction, from, _to, amount) =
+            parse_tron_history_tx(&native, own).unwrap();
+        assert_eq!(direction, "in");
+        assert_eq!(from, "TAsing");
+        assert_eq!(amount, "1000");
+        assert!(wallet_security::activity::classify_dust(
+            "TRX", 6, &direction, Some(&amount), Some(&from), &[]
+        )
+        .is_dust);
+        // Contract lain bukan TransferContract: tidak dikarang.
+        let other = json!({
+            "raw_data": { "contract": [{ "type": "TriggerSmartContract",
+                "parameter": { "value": {} } }]}
+        });
+        assert!(parse_tron_history_tx(&other, own).is_none());
+
+        let trc20 = json!({
+            "from": "TAsing", "to": own, "value": "1000",
+            "token_info": { "symbol": "USDT", "decimals": 6 }
+        });
+        let (direction, from, _to, amount, symbol, decimals) =
+            parse_trc20_history_tx(&trc20, own).unwrap();
+        assert_eq!((direction.as_str(), symbol.as_str(), decimals), ("in", "USDT", 6));
+        assert!(wallet_security::activity::classify_dust(
+            &symbol, decimals, &direction, Some(&amount), Some(&from), &[]
+        )
+        .is_dust);
+    }
+}

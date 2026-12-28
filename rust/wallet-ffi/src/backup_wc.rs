@@ -20,6 +20,10 @@ use wallet_evm::U256;
 
 const BACKUP_FORMAT: &str = "nexora-wallet-backup";
 const BACKUP_VERSION: u64 = 1;
+/// Setting yang TIDAK PERNAH ikut backup, walau suatu hari masuk
+/// daftar izin: API key TronGrid adalah kredensial lokal perangkat;
+/// pengguna memasukkannya lagi di perangkat tujuan.
+const BACKUP_EXCLUDED_SETTING_KEYS: &[&str] = &["trongrid_api_key"];
 /// Setting non-secret yang ikut backup.
 const BACKUP_SETTING_KEYS: &[&str] = &[
     "relay_url",
@@ -102,6 +106,9 @@ fn backup_payload(app: &App) -> WalletResult<Value> {
         .collect();
     let mut settings = serde_json::Map::new();
     for (key, value) in app.storage.all_settings()? {
+        if BACKUP_EXCLUDED_SETTING_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         if BACKUP_SETTING_KEYS.contains(&key.as_str()) || key.starts_with("rpc_") {
             settings.insert(key, Value::String(value));
         }
@@ -314,12 +321,23 @@ pub fn backup_import(app: &App, payload: &Value) -> WalletResult<Value> {
     if let Some(approvals) = parsed.get("approvals").and_then(|v| v.as_array()) {
         for entry in approvals {
             let Some(wallet_id) = wallet_id_at(entry) else { continue };
+            // Catatan dengan checksum alamat tidak valid tidak
+            // dihidupkan lagi dari backup; router QuickSwap lama yang
+            // salah juga ditolak di storage::record_approval.
+            let token = entry.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let spender = entry.get("spender").and_then(|v| v.as_str()).unwrap_or("");
+            let (Ok(token), Ok(spender)) = (
+                wallet_evm::validate_evm_address(token),
+                wallet_evm::validate_evm_address(spender),
+            ) else {
+                continue;
+            };
             let _ = app.storage.record_approval(
                 wallet_id,
                 entry.get("network_id").and_then(|v| v.as_str()).unwrap_or(""),
-                entry.get("token").and_then(|v| v.as_str()).unwrap_or(""),
+                &token,
                 entry.get("token_symbol").and_then(|v| v.as_str()).unwrap_or(""),
-                entry.get("spender").and_then(|v| v.as_str()).unwrap_or(""),
+                &spender,
                 entry.get("spender_label").and_then(|v| v.as_str()).unwrap_or(""),
                 entry
                     .get("created_at")
@@ -333,6 +351,9 @@ pub fn backup_import(app: &App, payload: &Value) -> WalletResult<Value> {
     if mode == "replace" {
         if let Some(settings) = parsed.get("settings").and_then(|v| v.as_object()) {
             for (key, value) in settings {
+                if BACKUP_EXCLUDED_SETTING_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
                 if BACKUP_SETTING_KEYS.contains(&key.as_str()) || key.starts_with("rpc_") {
                     if let Some(text) = value.as_str() {
                         let _ = app.storage.set_setting(key, text);
@@ -354,19 +375,308 @@ pub fn backup_import(app: &App, payload: &Value) -> WalletResult<Value> {
     }))
 }
 
+// ------------------------------------------------------------ Signing Guard
+
+use wallet_security::signing_guard::{
+    analyze_signing as analyze_guard, GuardRisk, GuardSimulation, SigningGuard,
+    SigningGuardInput,
+};
+
+fn sanitize_label(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Label spender dari sesi WalletConnect: memuat nama/domain dApp
+/// bila frontend menyediakannya.
+pub(crate) fn wc_spender_label(payload: &Value) -> String {
+    let name = payload
+        .get("dapp_name")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_label(s, 64))
+        .unwrap_or_default();
+    let domain = payload
+        .get("dapp_domain")
+        .or_else(|| payload.get("dapp_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_label(s, 96))
+        .unwrap_or_default();
+    match (name.is_empty(), domain.is_empty()) {
+        (false, false) => format!("WalletConnect: {name} ({domain})"),
+        (false, true) => format!("WalletConnect: {name}"),
+        (true, false) => format!("WalletConnect: {domain}"),
+        (true, true) => "WalletConnect dApp".to_string(),
+    }
+}
+
+fn token_symbol_decimals_for(app: &App, network_id: &str, token: &str) -> (Option<String>, Option<u8>) {
+    for known in wallet_networks::KNOWN_TOKENS {
+        if known.network_id == network_id && known.contract_address.eq_ignore_ascii_case(token) {
+            return (Some(known.symbol.to_string()), Some(known.decimals));
+        }
+    }
+    if let Ok(customs) = app.session_custom_tokens() {
+        for custom in customs {
+            if custom.network == network_id
+                && custom.contract_address.eq_ignore_ascii_case(token)
+            {
+                return (custom.symbol, custom.decimals);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn parse_typed_data_payload(payload: &Value) -> Option<Value> {
+    match payload.get("typed_data_json").or_else(|| payload.get("typed_data")) {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+        Some(other @ Value::Object(_)) => Some(other.clone()),
+        _ => None,
+    }
+}
+
+/// Bangun input guard dari payload command/WC + simulasi eth_call
+/// untuk transaksi EVM bila RPC tersedia (tanpa state override).
+fn build_guard(
+    app: &App,
+    payload: &Value,
+    kind_override: Option<&str>,
+    internal: bool,
+    simulate: bool,
+) -> WalletResult<SigningGuard> {
+    let seed = app.session_seed()?;
+    let own = wallet_evm::address_from_seed(&seed)?;
+    let typed_data = parse_typed_data_payload(payload);
+    let kind = kind_override
+        .map(|k| k.to_string())
+        .or_else(|| {
+            payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| {
+            if typed_data.is_some() {
+                "typed_data".to_string()
+            } else if payload.get("message").is_some() {
+                "personal_sign".to_string()
+            } else {
+                "transaction".to_string()
+            }
+        });
+    // Tanpa network_id eksplisit, chainId domain tidak dicek terhadap
+    // tebakan jaringan (tidak mengarang mismatch).
+    let network_id_explicit = payload.get("network_id").and_then(|v| v.as_str());
+    let network_id = network_id_explicit.unwrap_or("ethereum").to_string();
+    let network = wallet_networks::network_by_id(&network_id);
+    let to = payload
+        .get("to")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let value_wei = payload
+        .get("value_wei")
+        .or_else(|| payload.get("value"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| "0".to_string());
+    let data_hex = payload
+        .get("data")
+        .or_else(|| payload.get("data_hex"))
+        .or_else(|| payload.get("input"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("0x")
+        .to_string();
+    let (token_symbol, token_decimals) = match &to {
+        Some(token) => token_symbol_decimals_for(app, &network_id, token),
+        None => (None, None),
+    };
+    let input = SigningGuardInput {
+        kind: kind.clone(),
+        from: Some(own.clone()),
+        to: to.clone(),
+        value_wei: value_wei.clone(),
+        data_hex: data_hex.clone(),
+        message: payload
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        typed_data,
+        token_symbol,
+        token_decimals,
+        native_symbol: network.map(|n| n.symbol.to_string()).unwrap_or_else(|| "ETH".into()),
+        chain_id: network_id_explicit.and_then(|_| network.and_then(|n| n.chain_id)),
+        internal,
+        now_unix: net::now_unix(),
+    };
+    let mut guard = analyze_guard(&input);
+    if kind == "transaction" && simulate && wallet_networks::is_evm_network(&network_id) {
+        if let Some(to_address) = &to {
+            let simulation = match app.rpc_urls(&network_id) {
+                Ok(rpc) => {
+                    let value = wallet_security::signing_guard::parse_amount_value(&value_wei)
+                        .and_then(|decimal| U256::from_str_radix(&decimal, 10).ok())
+                        .unwrap_or(U256::ZERO);
+                    let data = wallet_security::signing_guard::hex_decode(&data_hex)
+                        .unwrap_or_default();
+                    match ops::evm_call_from_value(&rpc, Some(&own), to_address, value, &data) {
+                        Ok(_) => GuardSimulation::ok(),
+                        Err(WalletError::InvalidInput(message)) => {
+                            // Error logika RPC eth_call = revert.
+                            let reason = message
+                                .strip_prefix("RPC eth_call: ")
+                                .unwrap_or(&message)
+                                .to_string();
+                            GuardSimulation::revert(reason)
+                        }
+                        Err(e) => GuardSimulation::unavailable(e.to_string()),
+                    }
+                }
+                Err(e) => GuardSimulation::unavailable(e.to_string()),
+            };
+            guard.apply_simulation(simulation);
+        }
+    }
+    Ok(guard)
+}
+
+/// Command analyze_signing: pratinjau guard sebelum pengguna
+/// menyetujui permintaan dApp. Payload:
+/// {kind?, network_id?, to?, value_wei?/value?, data?/data_hex?,
+///  message?, typed_data_json?/typed_data?, simulate? (default true),
+///  source? ("internal" hanya untuk alur aplikasi sendiri)}
+/// Mengembalikan {guard: SigningGuard}.
+pub fn analyze_signing(app: &App, payload: &Value) -> WalletResult<Value> {
+    let internal = payload.get("internal").and_then(|v| v.as_bool()).unwrap_or(false)
+        || payload.get("source").and_then(|v| v.as_str()) == Some("internal");
+    let simulate = payload
+        .get("simulate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let guard = build_guard(app, payload, None, internal, simulate)?;
+    Ok(json!({ "guard": serde_json::to_value(&guard).unwrap_or(Value::Null) }))
+}
+
+/// Penegakan guard saat eksekusi WC: pola blocked ditolak; risiko
+/// high/critical wajib guard_acknowledged=true dari UI setelah
+/// pengguna membaca finding + ack_text.
+fn enforce_guard(guard: &SigningGuard, payload: &Value) -> WalletResult<()> {
+    if guard.blocked {
+        return Err(WalletError::InvalidInput(format!(
+            "Signing Guard memblokir permintaan ini: {}",
+            guard
+                .block_reason
+                .clone()
+                .unwrap_or_else(|| "pola drain terdeteksi".into())
+        )));
+    }
+    if guard.risk >= GuardRisk::High
+        && payload.get("guard_acknowledged").and_then(|v| v.as_bool()) != Some(true)
+    {
+        let titles: Vec<&str> = guard
+            .findings
+            .iter()
+            .filter(|f| f.severity >= GuardRisk::High)
+            .map(|f| f.title.as_str())
+            .collect();
+        return Err(WalletError::InvalidInput(format!(
+            "Signing Guard: risiko {} — {}. Baca peringatan di aplikasi dan konfirmasi \
+             eksplisit (guard_acknowledged) sebelum melanjutkan.",
+            guard.risk.as_str(),
+            titles.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn record_wc_approval_inner(
+    app: &App,
+    network_id: &str,
+    token: &str,
+    spender: &str,
+    token_symbol: Option<&str>,
+    spender_label: &str,
+) -> WalletResult<i64> {
+    let wallet_id = app.session_wallet_id()?;
+    let symbol = token_symbol
+        .map(|s| s.to_string())
+        .or_else(|| token_symbol_decimals_for(app, network_id, token).0)
+        .unwrap_or_else(|| "TOKEN".to_string());
+    app.storage.record_approval(
+        wallet_id,
+        network_id,
+        token,
+        &symbol,
+        spender,
+        spender_label,
+        &net::now_iso(),
+    )
+}
+
+/// Command record_wc_approval: frontend yang mengeksekusi approve
+/// lewat WC mencatatnya agar muncul di Approval Manager.
+/// Payload {network_id, token, spender, token_symbol?, dapp_name?,
+/// dapp_domain?, spender_label?}.
+pub fn record_wc_approval(app: &App, payload: &Value) -> WalletResult<Value> {
+    app.session_seed()?;
+    let network_id = require_str(payload, "network_id")?.to_string();
+    if !wallet_networks::is_evm_network(&network_id) {
+        return Err(WalletError::InvalidInput(format!(
+            "approval hanya untuk jaringan EVM, bukan '{network_id}'"
+        )));
+    }
+    let token = wallet_evm::validate_evm_address(require_str(payload, "token")?)?;
+    let spender = wallet_evm::validate_evm_address(require_str(payload, "spender")?)?;
+    let label = payload
+        .get("spender_label")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_label(s, 128))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| wc_spender_label(payload));
+    let id = record_wc_approval_inner(
+        app,
+        &network_id,
+        &token,
+        &spender,
+        payload.get("token_symbol").and_then(|v| v.as_str()),
+        &label,
+    )?;
+    Ok(json!({
+        "recorded": id != 0,
+        "id": id,
+        "spender_label": label,
+    }))
+}
+
 // ------------------------------------------------------------ WalletConnect
 
 pub fn wc_personal_sign(app: &App, payload: &Value) -> WalletResult<Value> {
     let message = require_str(payload, "message")?;
     let password = require_str(payload, "password")?;
     let seed = app.seed_from_password(password)?;
+    let guard = build_guard(app, payload, Some("personal_sign"), false, false)?;
+    enforce_guard(&guard, payload)?;
     let (signature, address) = wallet_evm::personal_sign(&seed, message.as_bytes())?;
-    Ok(json!({ "signature": signature, "address": address }))
+    Ok(json!({
+        "signature": signature,
+        "address": address,
+        "guard": serde_json::to_value(&guard).unwrap_or(Value::Null),
+    }))
 }
 
 pub fn wc_sign_typed_data(app: &App, payload: &Value) -> WalletResult<Value> {
     let password = require_str(payload, "password")?;
     let seed = app.seed_from_password(password)?;
+    let guard = build_guard(app, payload, Some("typed_data"), false, false)?;
+    enforce_guard(&guard, payload)?;
     // typed_data_json boleh string JSON atau objek langsung.
     let typed_data = match payload.get("typed_data_json") {
         Some(Value::String(text)) => serde_json::from_str::<Value>(text).map_err(|_| {
@@ -380,7 +690,32 @@ pub fn wc_sign_typed_data(app: &App, payload: &Value) -> WalletResult<Value> {
         }
     };
     let (signature, address) = wallet_evm::eip712::sign_typed_data(&seed, &typed_data)?;
-    Ok(json!({ "signature": signature, "address": address }))
+    // Permit yang ditandatangani dicatat sebagai approval agar bisa
+    // dipantau/dicabut di Approval Manager, berlabel dApp WC.
+    let network_id = payload
+        .get("network_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ethereum");
+    if wallet_networks::is_evm_network(network_id) {
+        let label = wc_spender_label(payload);
+        for permit in wallet_security::signing_guard::extract_permits(&typed_data) {
+            if let (Some(token), Some(spender)) = (&permit.token, &permit.spender) {
+                if let (Ok(token), Ok(spender)) = (
+                    wallet_evm::validate_evm_address(token),
+                    wallet_evm::validate_evm_address(spender),
+                ) {
+                    let _ = record_wc_approval_inner(
+                        app, network_id, &token, &spender, None, &label,
+                    );
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "signature": signature,
+        "address": address,
+        "guard": serde_json::to_value(&guard).unwrap_or(Value::Null),
+    }))
 }
 
 pub fn wc_send_transaction(app: &App, payload: &Value) -> WalletResult<Value> {
@@ -410,11 +745,15 @@ pub fn wc_send_transaction(app: &App, payload: &Value) -> WalletResult<Value> {
         .map_err(|_| WalletError::InvalidInput("data transaksi bukan hex valid".into()))?;
     let password = require_str(payload, "password")?;
     let seed = app.seed_from_password(password)?;
+    // Signing Guard + simulasi eth_call sebelum broadcast apa pun.
+    let guard = build_guard(app, payload, Some("transaction"), false, true)?;
+    enforce_guard(&guard, payload)?;
     let rpc = app.rpc_urls(&network_id)?;
     let (tx_hash, max_fee) =
-        ops::evm_send_signed(app, &network_id, &rpc, &seed, &to, value, data)?;
+        ops::evm_send_signed(app, &network_id, &rpc, &seed, &to, value.clone(), data.clone())?;
     let network = wallet_networks::network_by_id(&network_id).unwrap();
-    app.record_transaction(
+    let from = wallet_evm::address_from_seed(&seed)?;
+    app.record_transaction_detailed(
         &network_id,
         &tx_hash,
         "out",
@@ -424,11 +763,31 @@ pub fn wc_send_transaction(app: &App, payload: &Value) -> WalletResult<Value> {
             network.symbol
         ),
         format!("maks {} {}", ops::format_wei_as_native(max_fee, 18), network.symbol),
+        &from,
+        &to,
+        &value.to_string(),
+        network.symbol,
+        Some(18),
     )?;
+    // Approve/setApprovalForAll lewat WC tercatat berlabel dApp.
+    let data_hex = format!("0x{}", hex::encode(&data));
+    if let Some((spender, _amount)) =
+        wallet_security::signing_guard::decode_approval_calldata(&data_hex)
+    {
+        let _ = record_wc_approval_inner(
+            app,
+            &network_id,
+            &to,
+            &spender,
+            None,
+            &wc_spender_label(payload),
+        );
+    }
     Ok(json!({
         "tx_hash": tx_hash,
         "explorer_url": ops::explorer_tx_url(&network_id, &tx_hash),
         "status": "pending",
+        "guard": serde_json::to_value(&guard).unwrap_or(Value::Null),
     }))
 }
 
@@ -618,5 +977,197 @@ mod tests {
                 "password": "password-uji-123",
             }))
             .is_err());
+    }
+
+    #[test]
+    fn trongrid_api_key_never_in_backup() {
+        let app = app_with_two_wallets();
+        app.handle_command(&json!({
+            "cmd": "set_trongrid_api_key", "api_key": "kunci-trongrid-rahasia-123",
+        }))
+        .unwrap();
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["trongrid_api_key"], "kunci-trongrid-rahasia-123");
+        // Payload backup tidak memuat key maupun nilainya.
+        let payload = super::backup_payload(&app).unwrap();
+        assert!(payload["settings"].get("trongrid_api_key").is_none());
+        assert!(!payload.to_string().contains("kunci-trongrid-rahasia-123"));
+        // Backup lama/asing yang memuat trongrid_api_key tidak dipulihkan.
+        let mut crafted = payload.clone();
+        crafted["settings"]["trongrid_api_key"] = json!("kunci-dari-backup-456");
+        let encrypted = wallet_crypto::encrypt_blob(
+            &serde_json::to_vec(&crafted).unwrap(),
+            "password-backup-9",
+        )
+        .unwrap();
+        let fresh = App::in_memory();
+        fresh
+            .handle_command(&json!({
+                "cmd": "backup_import",
+                "content_base64": crate::net::base64_encode(&encrypted),
+                "password": "password-backup-9",
+                "mode": "replace",
+            }))
+            .unwrap();
+        let settings = fresh.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["trongrid_api_key"], "");
+        // Validasi + hapus dengan kosong.
+        assert!(app
+            .handle_command(&json!({"cmd": "set_trongrid_api_key", "api_key": "ada spasi"}))
+            .is_err());
+        app.handle_command(&json!({"cmd": "set_trongrid_api_key", "api_key": "  "}))
+            .unwrap();
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["trongrid_api_key"], "");
+    }
+
+    #[test]
+    fn analyze_signing_and_wc_approval_recording() {
+        let app = App::in_memory();
+        app.handle_command(&json!({
+            "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC, "password": "password-uji-123",
+        }))
+        .unwrap();
+        // approve unlimited calldata: selector + spender + max.
+        let spender_word = format!("{:0>64}", "10ed43c718714eb63d5aa57b78b54704e256024e");
+        let data = format!("0x095ea7b3{}{}", spender_word, "f".repeat(64));
+        let analyzed = app
+            .handle_command(&json!({
+                "cmd": "analyze_signing",
+                "kind": "transaction",
+                "network_id": "bnb",
+                "to": "0x55d398326f99059fF775485246999027B3197955",
+                "value_wei": "0",
+                "data": data,
+                "simulate": false,
+            }))
+            .unwrap();
+        let guard = &analyzed["guard"];
+        assert_eq!(guard["risk"], "critical");
+        assert_eq!(guard["summary"]["function_name"], "approve");
+        assert_eq!(guard["summary"]["amount_display"], "Unlimited USDT");
+        assert_eq!(guard["blocked"], false);
+        assert!(guard["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unlimited_approve" && f["ack_text"].is_string()));
+
+        // record_wc_approval berlabel nama+domain dApp.
+        let recorded = app
+            .handle_command(&json!({
+                "cmd": "record_wc_approval",
+                "network_id": "bnb",
+                "token": "0x55d398326f99059fF775485246999027B3197955",
+                "spender": "0x10ED43C718714eb63d5aA57B78B54704E256024E",
+                "dapp_name": "Contoh DEX",
+                "dapp_domain": "dex.example",
+            }))
+            .unwrap();
+        assert_eq!(recorded["recorded"], true);
+        assert_eq!(recorded["spender_label"], "WalletConnect: Contoh DEX (dex.example)");
+        let wallet_id = app.session_wallet_id().unwrap();
+        let approvals = app.storage.list_recorded_approvals(wallet_id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert!(approvals[0].spender_label.contains("dex.example"));
+        // Settings memuat approval_count untuk Pusat Keamanan.
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["approval_count"], 1);
+        assert_eq!(settings["security"]["approval_known_router_count"], 3);
+        assert!(settings["security"]["auto_lock_minutes"].is_number());
+        assert!(settings["biometric_enabled"].is_null());
+    }
+
+    #[test]
+    fn blind_personal_sign_requires_guard_ack() {
+        let app = App::in_memory();
+        app.handle_command(&json!({
+            "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC, "password": "password-uji-123",
+        }))
+        .unwrap();
+        let hash_message = format!("0x{}", "ab".repeat(32));
+        let err = app
+            .handle_command(&json!({
+                "cmd": "wc_personal_sign",
+                "message": hash_message,
+                "password": "password-uji-123",
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Signing Guard"), "{err}");
+        // Dengan pengakuan eksplisit, tanda tangan jalan + guard ikut.
+        let signed = app
+            .handle_command(&json!({
+                "cmd": "wc_personal_sign",
+                "message": hash_message,
+                "password": "password-uji-123",
+                "guard_acknowledged": true,
+            }))
+            .unwrap();
+        assert_eq!(signed["guard"]["risk"], "critical");
+    }
+
+    #[test]
+    fn permit_typed_data_signing_records_approval() {
+        let app = App::in_memory();
+        app.handle_command(&json!({
+            "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC, "password": "password-uji-123",
+        }))
+        .unwrap();
+        let typed = json!({
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "version", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"}
+                ],
+                "Permit": [
+                    {"name": "owner", "type": "address"},
+                    {"name": "spender", "type": "address"},
+                    {"name": "value", "type": "uint256"},
+                    {"name": "nonce", "type": "uint256"},
+                    {"name": "deadline", "type": "uint256"}
+                ]
+            },
+            "primaryType": "Permit",
+            "domain": {
+                "name": "Tether USD", "version": "1", "chainId": 56,
+                "verifyingContract": "0x55d398326f99059fF775485246999027B3197955"
+            },
+            "message": {
+                "owner": "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
+                "spender": "0x10ED43C718714eb63d5aA57B78B54704E256024E",
+                "value": "1000000000000000000",
+                "nonce": 0,
+                "deadline": 1900000000
+            }
+        });
+        // Tanpa ack ditolak (risiko high).
+        assert!(app
+            .handle_command(&json!({
+                "cmd": "wc_sign_typed_data",
+                "typed_data_json": typed.to_string(),
+                "password": "password-uji-123",
+                "network_id": "bnb",
+            }))
+            .is_err());
+        let signed = app
+            .handle_command(&json!({
+                "cmd": "wc_sign_typed_data",
+                "typed_data_json": typed.to_string(),
+                "password": "password-uji-123",
+                "network_id": "bnb",
+                "guard_acknowledged": true,
+                "dapp_name": "Contoh DEX",
+                "dapp_domain": "dex.example",
+            }))
+            .unwrap();
+        assert_eq!(signed["guard"]["risk"], "high");
+        let wallet_id = app.session_wallet_id().unwrap();
+        let approvals = app.storage.list_recorded_approvals(wallet_id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].token_symbol, "USDT");
+        assert!(approvals[0].spender_label.contains("Contoh DEX"));
     }
 }

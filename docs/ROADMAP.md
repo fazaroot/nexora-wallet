@@ -1,6 +1,6 @@
 # Roadmap & Status Phase
 
-Status per v1.1.0. "Berfungsi" berarti kode nyata terhubung dan
+Status per v1.1.1. "Berfungsi" berarti kode nyata terhubung dan
 teruji unit/build; bukti perangkat POCO M6 dicatat terpisah dan
 tidak diklaim sebelum Astr menguji.
 
@@ -40,7 +40,25 @@ kirim SPL/TRC-20 nyata, restore backup antar-perangkat, ganti
 wallet. Multi-akun turunan (index alamat) ditunda jujur; multi-
 wallet penuh yang tersedia.
 
-## Di luar scope v1.1.0
+## v1.1.1 (2026-12-29)
+
+- Perbaikan router QuickSwap Polygon (alamat lama salah checksum),
+  audit on-chain semua kontrak bawaan, test checksum EIP-55, dan
+  pembersihan catatan approval router lama.
+- TRC-20 tahan rate-limit TronGrid: request dikurangi, retry
+  terbatas backoff/Retry-After, cache saldo terakhir per wallet,
+  API key TronGrid opsional lokal (tidak ikut backup).
+- Chart trading candlestick OHLC 24J/7H/30H + MA + volume +
+  crosshair, sparkline gradasi, UI glassmorphism orange-hitam soft.
+- Signing Guard anti-drain, filter dust/spam, banner aktivitas
+  tidak biasa, Pusat Keamanan + checklist anti-malware + panduan
+  darurat wallet bocor.
+
+Belum terbukti di POCO M6 untuk v1.1.1: chart/glass visual,
+crosshair sentuh, TRC-20 saat TronGrid 429, Signing Guard ke dApp
+nyata, Pusat Keamanan.
+
+## Di luar scope v1.1.1
 
 - Hardware wallet, multisig, account abstraction.
 - NFT, staking, bridge.

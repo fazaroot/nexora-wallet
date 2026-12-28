@@ -1,7 +1,7 @@
 // Komponen & helper UI bersama (dipakai App.tsx dan features.tsx).
 // Tema orange-hitam soft v1.0.2 dipertahankan; logo kripto terbundel lokal
 // (cryptocurrency-icons, CC0-1.0), tanpa fetch logo saat runtime.
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import btcLogo from 'cryptocurrency-icons/svg/color/btc.svg';
 import ltcLogo from 'cryptocurrency-icons/svg/color/ltc.svg';
 import ethLogo from 'cryptocurrency-icons/svg/color/eth.svg';
@@ -11,7 +11,13 @@ import solLogo from 'cryptocurrency-icons/svg/color/sol.svg';
 import trxLogo from 'cryptocurrency-icons/svg/color/trx.svg';
 import usdtLogo from 'cryptocurrency-icons/svg/color/usdt.svg';
 import { bridge, type GenericPreview, type PortfolioAsset } from './bridge';
-import { buildLineChart, fmtChangePercent } from './chart';
+import {
+  alignVolumes, buildLineChart, candleChangePercent, candlesFromPoints,
+  crosshairIndex, downsampleCandles, fmtChangePercent, fmtChartTime,
+  fmtPriceAdaptive, fmtVolume, movingAverage, normalizeCandles, parseTimeMs,
+  pickMaPeriods, priceDomain,
+} from './chart';
+import { riskLabel, type GuardAssessment, type UnusualActivity } from './guard';
 
 export const NETWORK_LABEL: Record<string, string> = {
   bitcoin: 'Bitcoin',
@@ -288,13 +294,25 @@ export function watchTxStatus(txHash: string, label: string): void {
   window.setTimeout(() => void tick(), 15_000);
 }
 
-// --- Grafik SVG ---
-const priceCache = new Map<string, Promise<{ t: string | number; price: number }[]>>();
-export function fetchPriceHistory(symbol: string, days: number) {
+// --- Grafik SVG: sparkline + chart trading candlestick/garis v1.1.1 ---
+// Response backend v1.1.1 diperluas (candles/volumes opsional); field absen
+// ditangani jujur: candle diturunkan dari points dan dilabeli, atau garis.
+export interface PriceHistoryResponse {
+  symbol?: string;
+  days?: number;
+  points?: { t: string | number; price: number }[];
+  candles?: { t: string | number; open: number; high: number; low: number; close: number }[];
+  volumes?: { t: string | number; volume: number }[];
+  source?: string;
+}
+
+const priceCache = new Map<string, Promise<PriceHistoryResponse>>();
+export function fetchPriceHistory(symbol: string, days: number): Promise<PriceHistoryResponse> {
   const key = `${symbol.toUpperCase()}:${days}`;
   let cached = priceCache.get(key);
   if (!cached) {
-    cached = bridge.priceHistory(symbol.toUpperCase(), days).then((r) => r.points);
+    cached = (bridge.priceHistory(symbol.toUpperCase(), days) as Promise<PriceHistoryResponse>)
+      .then((r) => r ?? {});
     // Kegagalan tidak di-cache permanen: percobaan berikutnya boleh ulang.
     cached.catch(() => priceCache.delete(key));
     priceCache.set(key, cached);
@@ -302,13 +320,24 @@ export function fetchPriceHistory(symbol: string, days: number) {
   return cached;
 }
 
+export function invalidatePriceHistory(symbol: string, days: number): void {
+  priceCache.delete(`${symbol.toUpperCase()}:${days}`);
+}
+
 export function Sparkline({ symbol }: { symbol: string }) {
   const [values, setValues] = useState<number[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const rawId = useId().replace(/[^A-Za-z0-9]/g, '');
+  const gradId = `spark-${symbol.replace(/[^A-Za-z0-9]/g, '')}-${rawId}`;
   useEffect(() => {
     let alive = true;
     fetchPriceHistory(symbol, 1)
-      .then((pts) => { if (alive) setValues(pts.map((p) => p.price)); })
+      .then((r) => {
+        if (!alive) return;
+        const fromPoints = (r.points ?? []).map((p) => p.price);
+        const fromCandles = normalizeCandles(r.candles).map((c) => c.close);
+        setValues(fromPoints.length >= 2 ? fromPoints : fromCandles);
+      })
       .catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
   }, [symbol]);
@@ -317,59 +346,335 @@ export function Sparkline({ symbol }: { symbol: string }) {
   if (!chart) return <span className="sparkline-placeholder" aria-hidden="true" />;
   return (
     <svg className="sparkline" viewBox="0 0 72 24" aria-label={`Grafik harga ${symbol} 24 jam, ${fmtChangePercent(chart.changePercent)}`}>
-      <path d={chart.areaPath} className={chart.up ? 'chart-area up' : 'chart-area down'} />
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ff842e" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="#ff842e" stopOpacity="0.02" />
+        </linearGradient>
+      </defs>
+      <path d={chart.areaPath} fill={`url(#${gradId})`} />
       <path d={chart.path} className={chart.up ? 'chart-line up' : 'chart-line down'} fill="none" />
     </svg>
   );
 }
 
+type ChartDays = 1 | 7 | 30;
+type ChartMode = 'candle' | 'line';
+
+const MA_COLORS: Record<number, string> = { 7: '#ffcf5c', 20: '#4cc9c0' };
+
 export function PriceChart({ symbol }: { symbol: string }) {
-  const [days, setDays] = useState<1 | 7>(1);
-  const [values, setValues] = useState<number[] | null>(null);
+  const [days, setDays] = useState<ChartDays>(1);
+  const [mode, setMode] = useState<ChartMode>('candle');
+  const [data, setData] = useState<PriceHistoryResponse | null>(null);
   const [error, setError] = useState('');
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [selected, setSelected] = useState<number | null>(null);
+  const gradId = `price-area-${useId().replace(/[^A-Za-z0-9]/g, '')}`;
+
   useEffect(() => {
     let alive = true;
-    setValues(null); setError('');
+    setData(null); setError(''); setSelected(null);
     fetchPriceHistory(symbol, days)
-      .then((pts) => { if (alive) setValues(pts.map((p) => p.price)); })
+      .then((r) => { if (alive) setData(r); })
       .catch((e) => { if (alive) setError(errText(e)); });
     return () => { alive = false; };
-  }, [symbol, days]);
-  const chart = values ? buildLineChart(values, 320, 110, 6) : null;
+  }, [symbol, days, retryNonce]);
+
+  const retry = () => {
+    invalidatePriceHistory(symbol, days);
+    setRetryNonce((n) => n + 1);
+  };
+
+  const backendCandles = data ? normalizeCandles(data.candles) : [];
+  const derived = backendCandles.length < 2 && data
+    ? candlesFromPoints(data.points)
+    : [];
+  const rawCandles = backendCandles.length >= 2 ? backendCandles : derived;
+  const candles = downsampleCandles(rawCandles, 90);
+  const volumes = alignVolumes(candles, data?.volumes);
+  const hasVolume = volumes.some((v) => v > 0);
+  const closes = candles.map((c) => c.close);
+  const maPeriods = pickMaPeriods(candles.length);
+  const maSeries = maPeriods.map((p) => ({ period: p, values: movingAverage(closes, p) }));
+
+  const domain = candles.length >= 2
+    ? priceDomain([
+        ...candles.flatMap((c) => [c.high, c.low]),
+        ...maSeries.flatMap((m) => m.values.filter((v): v is number => v !== null)),
+      ])
+    : null;
+
+  const first = candles[0];
+  const last = candles[candles.length - 1];
+  const periodChange = first && last && first.open !== 0
+    ? ((last.close - first.open) / Math.abs(first.open)) * 100
+    : null;
+  const periodHigh = candles.length ? Math.max(...candles.map((c) => c.high)) : null;
+  const periodLow = candles.length ? Math.min(...candles.map((c) => c.low)) : null;
+  const shownIndex = selected !== null && selected < candles.length
+    ? selected
+    : candles.length - 1;
+  const shown = candles[shownIndex];
+
+  // Geometri viewBox tetap; SVG diskalakan responsif oleh CSS.
+  const W = 340;
+  const H = 212;
+  const plotLeft = 4;
+  const plotRight = 274; // ruang sumbu harga kanan + tag harga terakhir
+  const plotTop = 8;
+  const priceBottom = hasVolume ? 148 : 176;
+  const volTop = 154;
+  const volBottom = 182;
+  const timeY = 200;
+  const x = (i: number) => candles.length <= 1
+    ? (plotLeft + plotRight) / 2
+    : plotLeft + (i / (candles.length - 1)) * (plotRight - plotLeft);
+  const y = (v: number) => domain
+    ? plotTop + (1 - (v - domain.min) / (domain.max - domain.min)) * (priceBottom - plotTop)
+    : plotTop;
+  const stepX = candles.length > 1 ? (plotRight - plotLeft) / (candles.length - 1) : 10;
+  const bodyW = Math.max(1.6, Math.min(9, stepX * 0.62));
+  const maxVol = hasVolume ? Math.max(...volumes) : 0;
+
+  const seriesPath = (values: (number | null)[]): string => {
+    let d = '';
+    values.forEach((v, i) => {
+      if (v === null || !Number.isFinite(v)) return;
+      d += `${d ? ' L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+    });
+    return d;
+  };
+  const linePath = seriesPath(closes);
+  const areaPath = linePath
+    ? `${linePath} L${x(candles.length - 1).toFixed(1)},${priceBottom} L${x(0).toFixed(1)},${priceBottom} Z`
+    : '';
+
+  const timeTickIdx = candles.length >= 2
+    ? [...new Set([0, Math.floor((candles.length - 1) / 3),
+        Math.floor(((candles.length - 1) * 2) / 3), candles.length - 1])]
+    : [];
+
+  const handlePointer = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (candles.length < 2) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const vx = ((e.clientX - rect.left) / rect.width) * W;
+    setSelected(crosshairIndex(vx, plotLeft, plotRight - plotLeft, candles.length));
+  };
+
+  const dayLabel = days === 1 ? '24 jam' : days === 7 ? '7 hari' : '30 hari';
+
   return (
     <div className="chart-box">
       <div className="chart-head">
-        <span className="muted small-text">Harga {symbol}</span>
-        {chart ? (
-          <span className={chart.up ? 'ok-text' : 'error'}>
-            {fmtChangePercent(chart.changePercent)} ({days === 1 ? '24 jam' : '7 hari'})
-          </span>
+        <div className="chart-title-block">
+          <span className="muted small-text">Harga {symbol} · {dayLabel}</span>
+          {last ? (
+            <span className="chart-last-price">{fmtPriceAdaptive(last.close)}</span>
+          ) : null}
+          {periodChange !== null ? (
+            <span className={periodChange >= 0 ? 'ok-text chart-change' : 'error chart-change'}>
+              {periodChange >= 0 ? '▲' : '▼'} {fmtChangePercent(periodChange)}
+            </span>
+          ) : null}
+        </div>
+        {periodHigh !== null && periodLow !== null ? (
+          <div className="chart-hilo muted small-text">
+            <span>Tinggi <strong>{fmtPriceAdaptive(periodHigh)}</strong></span>
+            <span>Rendah <strong>{fmtPriceAdaptive(periodLow)}</strong></span>
+          </div>
         ) : null}
+      </div>
+
+      <div className="chart-controls">
         <div className="segmented chart-seg" role="group" aria-label="Rentang grafik harga">
-          {([1, 7] as const).map((d) => (
+          {([1, 7, 30] as const).map((d) => (
             <button key={d} type="button" className={days === d ? 'seg active' : 'seg'}
               aria-pressed={days === d} onClick={() => setDays(d)}>
-              {d === 1 ? '24j' : '7h'}
+              {d === 1 ? '24J' : d === 7 ? '7H' : '30H'}
             </button>
           ))}
         </div>
+        <div className="segmented chart-seg" role="group" aria-label="Mode grafik">
+          <button type="button" className={mode === 'candle' ? 'seg active' : 'seg'}
+            aria-pressed={mode === 'candle'} onClick={() => setMode('candle')}>
+            Lilin
+          </button>
+          <button type="button" className={mode === 'line' ? 'seg active' : 'seg'}
+            aria-pressed={mode === 'line'} onClick={() => setMode('line')}>
+            Garis
+          </button>
+        </div>
       </div>
+
       {error ? (
-        <p className="muted small-text">Grafik tidak tersedia: {error}</p>
-      ) : !values ? (
-        <p className="muted small-text">Memuat grafik harga…</p>
-      ) : !chart ? (
-        <p className="muted small-text">Grafik tidak tersedia (data harga belum cukup).</p>
+        <div className="chart-empty">
+          <p className="muted small-text">Grafik tidak tersedia: {error}</p>
+          <button type="button" className="btn small ghost" onClick={retry}>
+            <Icon d={ICONS.refresh} /> Coba Lagi
+          </button>
+        </div>
+      ) : !data ? (
+        <div className="chart-skeleton" role="status" aria-label="Memuat grafik harga">
+          <span className="muted small-text">Memuat grafik harga…</span>
+        </div>
+      ) : candles.length < 2 || !domain || !shown ? (
+        <div className="chart-empty">
+          <p className="muted small-text">
+            Grafik tidak tersedia: data harga {symbol} untuk {dayLabel} belum cukup
+            dari sumber harga. Saldo dan kirim tidak terpengaruh.
+          </p>
+          <button type="button" className="btn small ghost" onClick={retry}>
+            <Icon d={ICONS.refresh} /> Coba Lagi
+          </button>
+        </div>
       ) : (
         <>
-          <svg className="price-chart" viewBox="0 0 320 110" role="img"
-            aria-label={`Grafik harga ${symbol} ${days === 1 ? '24 jam' : '7 hari'}, perubahan ${fmtChangePercent(chart.changePercent)}`}>
-            <path d={chart.areaPath} className={chart.up ? 'chart-area up' : 'chart-area down'} />
-            <path d={chart.path} className={chart.up ? 'chart-line up' : 'chart-line down'} fill="none" />
+          <div className="chart-ohlc" aria-live="polite">
+            <span className="chart-ohlc-time">{fmtChartTime(shown.t, days)}</span>
+            <span>Buka <strong>{fmtPriceAdaptive(shown.open)}</strong></span>
+            <span>Tinggi <strong>{fmtPriceAdaptive(shown.high)}</strong></span>
+            <span>Rendah <strong>{fmtPriceAdaptive(shown.low)}</strong></span>
+            <span>Tutup <strong>{fmtPriceAdaptive(shown.close)}</strong></span>
+            <span className={(candleChangePercent(shown) ?? 0) >= 0 ? 'ok-text' : 'error'}>
+              {fmtChangePercent(candleChangePercent(shown))}
+            </span>
+            {hasVolume ? (
+              <span>Vol <strong>{fmtVolume(volumes[shownIndex])}</strong></span>
+            ) : null}
+          </div>
+
+          <svg
+            className="price-chart trading-chart"
+            viewBox={`0 0 ${W} ${H}`}
+            role="img"
+            tabIndex={0}
+            aria-label={`Grafik ${mode === 'candle' ? 'lilin' : 'garis'} harga ${symbol} ${dayLabel}, perubahan ${fmtChangePercent(periodChange)}. Sentuh dan geser untuk melihat candle, atau gunakan tombol panah.`}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+              handlePointer(e);
+            }}
+            onPointerMove={(e) => { if (e.buttons > 0 || e.pointerType === 'mouse') handlePointer(e); }}
+            onPointerUp={() => setSelected(null)}
+            onPointerCancel={() => setSelected(null)}
+            onPointerLeave={() => setSelected(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                const cur = selected ?? candles.length - 1;
+                const next = e.key === 'ArrowLeft' ? cur - 1 : cur + 1;
+                setSelected(Math.min(candles.length - 1, Math.max(0, next)));
+              } else if (e.key === 'Escape') {
+                setSelected(null);
+              }
+            }}
+          >
+            <defs>
+              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#ff842e" stopOpacity="0.30" />
+                <stop offset="100%" stopColor="#ff842e" stopOpacity="0.02" />
+              </linearGradient>
+            </defs>
+
+            {domain.ticks.map((tick, i) => (
+              <g key={i}>
+                <line x1={plotLeft} x2={plotRight} y1={y(tick)} y2={y(tick)} className="chart-grid" />
+                <text x={W - 2} y={y(tick) + 3} textAnchor="end" className="chart-axis-text">
+                  {fmtPriceAdaptive(tick)}
+                </text>
+              </g>
+            ))}
+
+            {hasVolume ? (
+              <g aria-hidden="true">
+                <text x={plotLeft} y={volTop - 2} className="chart-axis-text">
+                  Vol maks {fmtVolume(maxVol)}
+                </text>
+                {candles.map((c, i) => {
+                  const v = volumes[i];
+                  if (!v || maxVol <= 0) return null;
+                  const h = Math.max(1, (v / maxVol) * (volBottom - volTop));
+                  return (
+                    <rect key={i} x={x(i) - bodyW / 2} y={volBottom - h}
+                      width={bodyW} height={h}
+                      className={c.close >= c.open ? 'chart-vol up' : 'chart-vol down'} />
+                  );
+                })}
+              </g>
+            ) : null}
+
+            {mode === 'line' ? (
+              <>
+                <path d={areaPath} fill={`url(#${gradId})`} />
+                <path d={linePath} className="chart-line-main" fill="none" />
+              </>
+            ) : (
+              candles.map((c, i) => {
+                const up = c.close >= c.open;
+                const bodyTop = y(Math.max(c.open, c.close));
+                const bodyH = Math.max(1.2, Math.abs(y(c.open) - y(c.close)));
+                return (
+                  <g key={i} className={up ? 'candle up' : 'candle down'}>
+                    <line x1={x(i)} x2={x(i)} y1={y(c.high)} y2={y(c.low)} className="candle-wick" />
+                    <rect x={x(i) - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH}
+                      rx={Math.min(1.5, bodyW / 3)} className="candle-body" />
+                  </g>
+                );
+              })
+            )}
+
+            {maSeries.map((m) => (
+              <path key={m.period} d={seriesPath(m.values)} fill="none"
+                stroke={MA_COLORS[m.period] ?? '#ffaa64'} strokeWidth="1.4"
+                strokeLinejoin="round" strokeLinecap="round" opacity="0.9" />
+            ))}
+
+            {last ? (
+              <g aria-hidden="true">
+                <line x1={plotLeft} x2={plotRight} y1={y(last.close)} y2={y(last.close)}
+                  className={(periodChange ?? 0) >= 0 ? 'chart-last-line up' : 'chart-last-line down'} />
+                <rect x={plotRight + 3} y={y(last.close) - 8} width={W - plotRight - 5} height={16} rx={4}
+                  className={(periodChange ?? 0) >= 0 ? 'chart-last-tag up' : 'chart-last-tag down'} />
+                <text x={W - 4} y={y(last.close) + 3.5} textAnchor="end" className="chart-last-tag-text">
+                  {fmtPriceAdaptive(last.close)}
+                </text>
+              </g>
+            ) : null}
+
+            {selected !== null ? (
+              <g aria-hidden="true">
+                <line x1={x(shownIndex)} x2={x(shownIndex)} y1={plotTop} y2={hasVolume ? volBottom : priceBottom}
+                  className="chart-crosshair" />
+                <line x1={plotLeft} x2={plotRight} y1={y(shown.close)} y2={y(shown.close)}
+                  className="chart-crosshair" />
+                <circle cx={x(shownIndex)} cy={y(shown.close)} r={3.4} className="chart-crosshair-dot" />
+              </g>
+            ) : null}
+
+            {timeTickIdx.map((i) => (
+              <text key={i} x={x(i)} y={timeY}
+                textAnchor={i === 0 ? 'start' : i === candles.length - 1 ? 'end' : 'middle'}
+                className="chart-axis-text">
+                {fmtChartTime(candles[i].t, days)}
+              </text>
+            ))}
           </svg>
-          <div className="chart-foot muted small-text">
-            <span>Rendah {fmtUsd(chart.min)}</span>
-            <span>Tinggi {fmtUsd(chart.max)}</span>
+
+          <div className="chart-legend muted small-text">
+            {maSeries.map((m) => {
+              const lastMa = [...m.values].reverse().find((v) => v !== null) ?? null;
+              return (
+                <span key={m.period} className="chart-legend-item">
+                  <span className="chart-legend-swatch" style={{ background: MA_COLORS[m.period] }} />
+                  MA{m.period}{lastMa !== null ? ` ${fmtPriceAdaptive(lastMa)}` : ''}
+                </span>
+              );
+            })}
+            {derived.length >= 2 ? (
+              <span>Lilin diturunkan dari titik harga sumber (bukan OHLC bursa).</span>
+            ) : null}
+            {data.source ? <span>Sumber: {data.source}</span> : null}
           </div>
         </>
       )}
@@ -378,20 +683,28 @@ export function PriceChart({ symbol }: { symbol: string }) {
 }
 
 export function PortfolioChart({ refreshKey }: { refreshKey: string }) {
-  const [values, setValues] = useState<number[] | null>(null);
+  const [points, setPoints] = useState<{ t: string | number; total_usd: number }[] | null>(null);
   const [error, setError] = useState('');
+  const gradId = `portfolio-area-${useId().replace(/[^A-Za-z0-9]/g, '')}`;
   useEffect(() => {
     let alive = true;
     bridge.portfolioHistory()
-      .then((r) => { if (alive) setValues(r.points.map((p) => p.total_usd)); })
+      .then((r) => { if (alive) setPoints(r.points ?? []); })
       .catch((e) => { if (alive) setError(errText(e)); });
     return () => { alive = false; };
   }, [refreshKey]);
-  const chart = values ? buildLineChart(values, 320, 90, 6) : null;
+  const values = points?.map((p) => p.total_usd) ?? null;
+  const chart = values ? buildLineChart(values, 320, 96, 8) : null;
   if (error) {
     return <p className="muted small-text">Grafik nilai portofolio tidak tersedia: {error}</p>;
   }
-  if (!values) return <p className="muted small-text">Memuat grafik portofolio…</p>;
+  if (!points) {
+    return (
+      <div className="chart-skeleton small" role="status" aria-label="Memuat grafik portofolio">
+        <span className="muted small-text">Memuat grafik portofolio…</span>
+      </div>
+    );
+  }
   if (!chart) {
     return (
       <p className="muted small-text">
@@ -400,17 +713,43 @@ export function PortfolioChart({ refreshKey }: { refreshKey: string }) {
       </p>
     );
   }
+  const firstT = parseTimeMs(points[0]?.t);
+  const lastT = parseTimeMs(points[points.length - 1]?.t);
   return (
     <div className="chart-box">
       <div className="chart-head">
-        <span className="muted small-text">Nilai portofolio tercatat</span>
-        <span className={chart.up ? 'ok-text' : 'error'}>{fmtChangePercent(chart.changePercent)}</span>
+        <div className="chart-title-block">
+          <span className="muted small-text">Nilai portofolio tercatat</span>
+          <span className="chart-last-price">{fmtUsd(chart.last)}</span>
+          <span className={chart.up ? 'ok-text chart-change' : 'error chart-change'}>
+            {chart.up ? '▲' : '▼'} {fmtChangePercent(chart.changePercent)}
+          </span>
+        </div>
+        <div className="chart-hilo muted small-text">
+          <span>Tinggi <strong>{fmtUsd(chart.max)}</strong></span>
+          <span>Rendah <strong>{fmtUsd(chart.min)}</strong></span>
+        </div>
       </div>
-      <svg className="price-chart" viewBox="0 0 320 90" role="img"
+      <svg className="price-chart" viewBox="0 0 320 96" role="img"
         aria-label={`Grafik nilai portofolio, perubahan ${fmtChangePercent(chart.changePercent)}`}>
-        <path d={chart.areaPath} className={chart.up ? 'chart-area up' : 'chart-area down'} />
-        <path d={chart.path} className={chart.up ? 'chart-line up' : 'chart-line down'} fill="none" />
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#ff842e" stopOpacity="0.32" />
+            <stop offset="100%" stopColor="#ff842e" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        {[0.25, 0.5, 0.75].map((f) => (
+          <line key={f} x1={4} x2={316} y1={96 * f} y2={96 * f} className="chart-grid" />
+        ))}
+        <path d={chart.areaPath} fill={`url(#${gradId})`} />
+        <path d={chart.path} className="chart-line-main" fill="none" />
       </svg>
+      {firstT && lastT ? (
+        <div className="chart-foot muted small-text">
+          <span>{fmtChartTime(firstT, 30)}</span>
+          <span>{fmtChartTime(lastT, 30)}</span>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -449,6 +788,207 @@ export function GenericPreviewView({ preview, title }: { preview: GenericPreview
       {(preview.warnings ?? []).map((w, i) => (
         <p className="warn-text" key={i}>{w}</p>
       ))}
+    </div>
+  );
+}
+
+/**
+ * Panel Signing Guard anti-drain v1.1.1: ringkasan manusiawi, simulasi,
+ * temuan pola drain, pengakuan wajib untuk risiko tinggi, penjelasan
+ * blocked + jalan keluar aman, dan edukasi frasa pemulihan.
+ */
+export function SigningGuardPanel({
+  assessment,
+  acks,
+  onAckChange,
+  domain,
+  peerName,
+  isNewSession,
+  showSessionExit,
+}: {
+  assessment: GuardAssessment;
+  acks: Record<string, boolean>;
+  onAckChange: (ackText: string, checked: boolean) => void;
+  /** Domain/URL dApp bila diketahui; ditampilkan besar. */
+  domain?: string;
+  peerName?: string;
+  isNewSession?: boolean;
+  /** Tampilkan jalan keluar sesi (tolak/putuskan/revoke) saat blocked. */
+  showSessionExit?: boolean;
+}) {
+  const { summary, simulation, findings } = assessment;
+  const riskClass =
+    assessment.risk === 'critical' || assessment.risk === 'high'
+      ? 'guard-high'
+      : assessment.risk === 'medium'
+        ? 'guard-medium'
+        : 'guard-low';
+  return (
+    <div className={`guard-panel ${riskClass}`} role="group" aria-label="Pemeriksaan keamanan tanda tangan">
+      {domain || peerName ? (
+        <div className="guard-domain">
+          <span className="muted small-text">Permintaan dari dApp</span>
+          <span className="guard-domain-name break">{domain || peerName}</span>
+          {domain && peerName ? <span className="muted small-text">{peerName}</span> : null}
+          {isNewSession ? (
+            <span className="chip warn">Sesi baru — pertama kali terhubung</span>
+          ) : null}
+        </div>
+      ) : isNewSession ? (
+        <p><span className="chip warn">Sesi baru — pertama kali terhubung</span></p>
+      ) : null}
+
+      <div className="guard-head">
+        <Icon d={ICONS.shield} />
+        <strong>Pemeriksaan Keamanan</strong>
+        <span className={`chip ${assessment.risk === 'low' ? 'ok' : assessment.risk === 'medium' ? 'warn' : 'danger'}`}>
+          {riskLabel(assessment.risk)}
+        </span>
+      </div>
+      <p className="muted small-text">
+        {assessment.source === 'local'
+          ? 'Analisis lokal di perangkat (decode fungsi & pola drain); guard server belum tersedia untuk permintaan ini.'
+          : assessment.source === 'backend+local'
+            ? 'Guard server + analisis lokal di perangkat.'
+            : 'Guard server aplikasi.'}
+      </p>
+
+      {summary.function_name || summary.token || summary.amount_display ||
+      summary.spender || summary.to || summary.native_value_display || summary.contract ? (
+        <div className="guard-summary">
+          {summary.function_name ? <KvRow label="Fungsi">{summary.function_name}</KvRow> : null}
+          {summary.token ? <KvRow label="Token">{summary.token}</KvRow> : null}
+          {summary.amount_display ? <KvRow label="Jumlah">{summary.amount_display}</KvRow> : null}
+          {summary.spender ? (
+            <KvRow label="Spender/operator">
+              <span className="mono break">{summary.spender}</span>
+            </KvRow>
+          ) : null}
+          {summary.to ? (
+            <KvRow label="Penerima"><span className="mono break">{summary.to}</span></KvRow>
+          ) : null}
+          {summary.native_value_display ? (
+            <KvRow label="Nilai native">{summary.native_value_display}</KvRow>
+          ) : null}
+          {summary.contract ? (
+            <KvRow label="Kontrak">
+              <span className="mono break">{summary.contract}</span>
+              {summary.contract_label ? (
+                <span className="block-text muted small-text">{summary.contract_label}</span>
+              ) : null}
+              {summary.contract_verified === true ? (
+                <span className="chip ok block-chip">Kontrak dikenal/terverifikasi</span>
+              ) : summary.contract_verified === false ? (
+                <span className="chip danger block-chip">Kontrak tak dikenal/belum terverifikasi</span>
+              ) : null}
+            </KvRow>
+          ) : summary.contract_label ? (
+            <KvRow label="Kontrak">{summary.contract_label}</KvRow>
+          ) : null}
+        </div>
+      ) : null}
+
+      {simulation ? (
+        simulation.ok ? (
+          <p className="ok-text small-text">
+            Simulasi berhasil: transaksi diperkirakan tidak revert. Simulasi bukan
+            jaminan aman — tetap periksa fungsi, spender, dan jumlah di atas.
+          </p>
+        ) : (
+          <p className="error small-text">
+            Simulasi GAGAL{simulation.revert_reason ? `: ${sanitizeErrorText(simulation.revert_reason)}` : ''}.
+            Transaksi kemungkinan revert dan tetap membakar fee; menolak adalah pilihan aman.
+          </p>
+        )
+      ) : (
+        <p className="muted small-text">Hasil simulasi tidak tersedia untuk permintaan ini.</p>
+      )}
+
+      {findings.map((f, i) => (
+        <div key={`${f.code}-${i}`}
+          className={`guard-finding ${f.severity === 'high' || f.severity === 'critical' ? 'danger' : f.severity === 'warn' ? 'warn' : 'info'}`}>
+          <strong>{f.title}</strong>
+          {f.detail ? <p>{f.detail}</p> : null}
+        </div>
+      ))}
+
+      {assessment.blocked ? (
+        <div className="danger-box">
+          <div className="danger-box-title">
+            <Icon d={ICONS.alert} /> Permintaan Diblokir
+          </div>
+          <p>{assessment.blockReason}</p>
+          <p>
+            Jalan keluar aman: <strong>tolak permintaan ini</strong>
+            {showSessionExit
+              ? ', putuskan sesi dApp di Pengaturan → WalletConnect → Sesi Aktif, dan cabut approval mencurigakan di menu Aset → Approval Token'
+              : ' dan jangan ulangi dari tautan/situs yang sama'}
+            . dApp yang sah tidak akan memaksa tanda tangan pola drain.
+          </p>
+        </div>
+      ) : assessment.ackTexts.length > 0 ? (
+        <div className="guard-acks">
+          {assessment.ackTexts.map((text) => (
+            <label className="check-row guard-ack" key={text}>
+              <input
+                type="checkbox"
+                checked={acks[text] === true}
+                onChange={(e) => onAckChange(text, e.target.checked)}
+              />
+              <span>{text}</span>
+            </label>
+          ))}
+          <p className="muted small-text">
+            Tombol setuju aktif setelah semua pengakuan di atas dicentang dan kata
+            sandi vault diisi.
+          </p>
+        </div>
+      ) : null}
+
+      <p className="guard-education">
+        Ingat: dApp yang sah <strong>tidak pernah</strong> meminta frasa pemulihan
+        (seed phrase) atau kunci privat. Siapa pun yang memintanya adalah penipu.
+      </p>
+    </div>
+  );
+}
+
+/** Banner mencolok aktivitas tidak biasa (saldo keluar bukan dari aplikasi). */
+export function UnusualActivityBanner({
+  activity,
+  onOpenHistory,
+  onOpenSecurity,
+}: {
+  activity: UnusualActivity;
+  onOpenHistory?: () => void;
+  onOpenSecurity?: () => void;
+}) {
+  if (!activity.active) return null;
+  return (
+    <div className="danger-box unusual-banner" role="alert">
+      <div className="danger-box-title">
+        <Icon d={ICONS.alert} /> Aktivitas Tidak Biasa Terdeteksi
+      </div>
+      <p>{activity.message}</p>
+      <p>
+        Bila ini bukan kamu: jangan tanda tangani apa pun dari dApp, putuskan sesi
+        WalletConnect, dan ikuti panduan darurat “Wallet terindikasi bocor” di
+        Pusat Keamanan.
+      </p>
+      {onOpenHistory || onOpenSecurity ? (
+        <div className="btn-row">
+          {onOpenHistory ? (
+            <button type="button" className="btn small danger" onClick={onOpenHistory}>
+              Lihat Riwayat
+            </button>
+          ) : null}
+          {onOpenSecurity ? (
+            <button type="button" className="btn small ghost" onClick={onOpenSecurity}>
+              Pusat Keamanan
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

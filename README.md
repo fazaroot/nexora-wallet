@@ -25,7 +25,8 @@ Cloudflare Workers untuk Muse AI.
   likuiditas DEX) dengan kategori + alasan. Tidak pernah label "aman"
   absolut.
 - Swap DEX V2 on-chain tanpa API key: PancakeSwap V2 (BSC),
-  Uniswap V2 (Ethereum), QuickSwap V2 (Polygon). Quote
+  Uniswap V2 (Ethereum), QuickSwap V2 (Polygon, router
+  `0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff`). Quote
   `getAmountsOut`, slippage, minimum received, price impact,
   approval exact amount, simulasi `eth_call` sebelum kirim.
 - Riwayat transaksi lokal SQLite + status receipt + riwayat chain
@@ -35,6 +36,31 @@ Cloudflare Workers untuk Muse AI.
   `https://wallet.xcode.eu.org/mcp` (configurable di Settings),
   tools read-only + draft transaksi. AI tidak bisa signing, mengirim,
   atau mengakses private key/mnemonic.
+
+## v1.1.1 (backend, 2026-12-29)
+
+- Signing Guard anti-drain untuk WalletConnect: decode
+  approve/transfer/transferFrom/setApprovalForAll/permit/multicall/
+  swap, deteksi unlimited approve, blind personal_sign, Permit
+  EIP-2612/Permit2, simulasi `eth_call` (revert = blokir), dan
+  pengakuan eksplisit wajib untuk risiko high/critical. Approval
+  dari sesi WC tercatat berlabel nama/domain dApp.
+- TRON tahan rate limit: retry terbatas 429/5xx dengan Retry-After,
+  API key TronGrid opsional di Pengaturan (hanya dikirim ke
+  api.trongrid.io/base TRON terkonfigurasi, tidak pernah ikut
+  backup), metadata TRC-20 sekuensial terbatas, dan cache saldo
+  TRC-20 terakhir per wallet yang ditandai stale saat 429 — bukan
+  saldo 0 palsu. Tanpa fallback TRON baru (endpoint alternatif yang
+  diprobe rusak/deprecated).
+- Grafik harga CoinGecko: points + candles OHLC + volumes untuk
+  1/7/30 hari, cache per simbol+hari, satu sumber gagal tidak
+  menggagalkan semuanya.
+- Anti-dust/drain: riwayat terima sangat kecil dari pengirim tak
+  dikenal ditandai dust/spam, dan saldo keluar besar tanpa transaksi
+  lokal dicatat sebagai aktivitas tidak biasa untuk banner UI.
+- Router QuickSwap Polygon diperbaiki dan catatan approval router
+  lama yang salah dibersihkan saat migrasi; semua alamat bawaan EVM
+  teruji checksum EIP-55.
 
 ## v1.1.0 (semua fitur, 2026-12-29)
 

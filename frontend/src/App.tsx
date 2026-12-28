@@ -45,16 +45,21 @@ import {
 } from './mnemonic';
 import {
   AssetLogo, CopyButton, EVM_NETWORKS, Header, ICONS, Icon, KvRow,
-  PortfolioChart, PriceChart, Sparkline, Warning, directionLabel, errText,
+  PortfolioChart, PriceChart, SigningGuardPanel, Sparkline,
+  UnusualActivityBanner, Warning, directionLabel, errText,
   fmtDate, fmtUsd, networkLabel, notificationsState, notifyUser,
   USDT_CONTRACT, sanitizeErrorText, shortAddr, txStatusClass, txStatusLabel, watchTxStatus,
 } from './ui';
+import {
+  analyzeCalldata, dustLabel, extractUnusualActivity, guardAcksSatisfied,
+  isDustTx, mergeGuard, normalizeBackendGuard, type UnusualActivity,
+} from './guard';
 
 type Phase = 'loading' | 'browser' | 'error' | 'onboarding' | 'unlock' | 'main';
 type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'confirm' | 'import';
 type Page = 'dashboard' | 'assets' | 'send' | 'swap' | 'ai' | 'settings' | 'history';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 
 
 const AUTO_LOCK_OPTIONS = [
@@ -158,6 +163,11 @@ export default function App() {
   const [wcSessions, setWcSessions] = useState<WcSessionInfo[]>([]);
   const [wcProposals, setWcProposals] = useState<WcProposal[]>([]);
   const [wcRequests, setWcRequests] = useState<WcRequest[]>([]);
+  const [wcNewTopics, setWcNewTopics] = useState<string[]>([]);
+  const wcKnownTopicsRef = useRef<Set<string> | null>(null);
+  const [historyUnusual, setHistoryUnusual] = useState<UnusualActivity>({
+    active: false, message: '',
+  });
   const wcManagerRef = useRef<WcManager | null>(null);
   const wcProjectRef = useRef('');
   const addressesRef = useRef<Address[]>([]);
@@ -166,6 +176,50 @@ export default function App() {
 
   const relayUrl = settings?.relay_url ?? status?.relay_url ?? '';
   const autoLockMinutes = settings?.auto_lock_minutes ?? status?.auto_lock_minutes ?? 5;
+
+  const applyWcSessions = useCallback((sessions: WcSessionInfo[]) => {
+    const topics = sessions.map((x) => x.topic);
+    if (wcKnownTopicsRef.current === null) {
+      // Muatan pertama: sesi lama bukan "baru".
+      wcKnownTopicsRef.current = new Set(topics);
+    } else {
+      const fresh = topics.filter((t) => !wcKnownTopicsRef.current?.has(t));
+      if (fresh.length > 0) {
+        setWcNewTopics((prev) => [...new Set([...prev, ...fresh])]);
+      }
+      wcKnownTopicsRef.current = new Set(topics);
+    }
+    setWcSessions(sessions);
+  }, []);
+
+  const unusualActivity: UnusualActivity = (() => {
+    const fromPortfolio = extractUnusualActivity(portfolio);
+    if (fromPortfolio.active) return fromPortfolio;
+    const fromStatus = extractUnusualActivity(status);
+    if (fromStatus.active) return fromStatus;
+    if (historyUnusual.active) return historyUnusual;
+    for (const tx of history) {
+      const fromTx = extractUnusualActivity(tx);
+      if (fromTx.active) return fromTx;
+    }
+    return { active: false, message: '' };
+  })();
+
+  const openSecurityCenter = useCallback(() => {
+    setPage('settings');
+    window.setTimeout(() => {
+      document.getElementById('pusat-keamanan')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  }, []);
+
+  const openApprovals = useCallback(() => {
+    setPage('assets');
+    window.setTimeout(() => {
+      document.getElementById('approval-manager')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  }, []);
 
   const refreshPortfolio = useCallback(async () => {
     setPortfolioBusy(true);
@@ -185,6 +239,7 @@ export default function App() {
     try {
       const res = fromChain ? await bridge.refreshHistory() : await bridge.getHistory();
       setHistory(res.transactions);
+      setHistoryUnusual(extractUnusualActivity(res));
     } catch (e) {
       setHistoryError(errText(e));
     } finally {
@@ -404,14 +459,14 @@ export default function App() {
                   ? prev
                   : [...prev, request],
               ),
-            onSessionsChanged: setWcSessions,
+            onSessionsChanged: applyWcSessions,
             onError: (message) => setWcError(message),
           },
         );
         if (!alive) return;
         wcManagerRef.current = manager;
         wcProjectRef.current = wcProjectId;
-        setWcSessions(manager.listSessions());
+        applyWcSessions(manager.listSessions());
         setWcStatus('ready');
       } catch (e) {
         if (!alive) return;
@@ -426,7 +481,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [phase, wcProjectId]);
+  }, [phase, wcProjectId, applyWcSessions]);
 
   const switchWallet = useCallback(
     async (wallet: WalletInfo, password: string) => {
@@ -457,7 +512,7 @@ export default function App() {
     void refreshHistory(false);
   }, [lockNow, refreshHistory, refreshPortfolio, refreshWallets]);
 
-  const wcApproveRequest = useCallback(async (request: WcRequest, password: string) => {
+  const wcApproveRequest = useCallback(async (request: WcRequest, password: string, meta?: { guardAcknowledged: boolean; peerUrl?: string }) => {
     const manager = wcManagerRef.current;
     if (!manager) throw new Error('WalletConnect belum aktif.');
     const network = caipChainToNetwork(request.chainId);
@@ -466,12 +521,12 @@ export default function App() {
     if (request.method === 'personal_sign') {
       const parts = personalSignParts(request.params);
       if (!parts) throw new Error('Parameter personal_sign tidak terbaca.');
-      const res = await bridge.wcPersonalSign(parts.message, password);
+      const res = await bridge.wcPersonalSign(parts.message, password, { guard_acknowledged: meta?.guardAcknowledged ?? false, dapp_name: request.peerName, dapp_domain: meta?.peerUrl, network_id: network });
       result = res.signature;
     } else if (request.method === 'eth_signTypedData_v4') {
       const params = Array.isArray(request.params) ? request.params : [];
       const typed = typeof params[1] === 'string' ? params[1] : JSON.stringify(params[1] ?? {});
-      const res = await bridge.wcSignTypedData(typed, password);
+      const res = await bridge.wcSignTypedData(typed, password, { guard_acknowledged: meta?.guardAcknowledged ?? false, dapp_name: request.peerName, dapp_domain: meta?.peerUrl, network_id: network });
       result = res.signature;
     } else if (request.method === 'eth_sendTransaction') {
       const tx = (Array.isArray(request.params) ? request.params[0] : request.params) as
@@ -488,6 +543,9 @@ export default function App() {
         value_wei: valueWei,
         data: typeof tx.data === 'string' && tx.data ? tx.data : '0x',
         password,
+        guard_acknowledged: meta?.guardAcknowledged ?? false,
+        dapp_name: request.peerName,
+        dapp_domain: meta?.peerUrl,
       });
       result = res.tx_hash;
       notifyUser('Transaksi dApp terkirim', `Tx ${shortAddr(res.tx_hash, 10, 6)} dikirim via WalletConnect.`);
@@ -607,6 +665,8 @@ export default function App() {
           historyError={historyError}
           onRefreshHistory={() => void refreshHistory(true)}
           onOpenHistory={() => setPage('history')}
+          onOpenSecurity={openSecurityCenter}
+          unusualActivity={unusualActivity}
           onTapAsset={setSelectedAsset}
         />
       )}
@@ -636,6 +696,14 @@ export default function App() {
       {page === 'ai' && (
         <AiAssistant
           relayUrl={relayUrl}
+          wcSessions={wcSessions}
+          onOpenWcSettings={() => {
+            setPage('settings');
+            window.setTimeout(() => {
+              document.getElementById('walletconnect')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 80);
+          }}
           onRelaySaved={(url) =>
             setSettings((prev) => (prev ? { ...prev, relay_url: url } : prev))
           }
@@ -669,6 +737,7 @@ export default function App() {
                     background_service_enabled: false,
                     wc_project_id: '',
                     ...patch,
+                    trongrid_api_key: patch.trongrid_api_key ?? '',
                   },
             )
           }
@@ -687,6 +756,7 @@ export default function App() {
               'Backup terimpor. Buka wallet dengan kata sandi wallet dari backup.',
             );
           }}
+          onOpenApprovals={openApprovals}
           wcProjectId={settings?.wc_project_id?.trim() ?? ''}
           wcStatus={wcStatus}
           wcError={wcError}
@@ -704,7 +774,7 @@ export default function App() {
           onWcDisconnect={async (topic) => {
             if (!wcManagerRef.current) throw new Error('WalletConnect belum aktif.');
             await wcManagerRef.current.disconnect(topic);
-            setWcSessions(wcManagerRef.current.listSessions());
+            applyWcSessions(wcManagerRef.current.listSessions());
           }}
         />
       )}
@@ -715,6 +785,8 @@ export default function App() {
           historyError={historyError}
           onRefresh={() => void refreshHistory(true)}
           onBack={() => setPage('dashboard')}
+          unusualActivity={unusualActivity}
+          onOpenSecurity={openSecurityCenter}
         />
       )}
       </div>
@@ -738,7 +810,7 @@ export default function App() {
             if (!wcManagerRef.current) throw new Error('WalletConnect belum aktif.');
             await wcManagerRef.current.approveProposal(id);
             setWcProposals((prev) => prev.filter((x) => x.id !== id));
-            setWcSessions(wcManagerRef.current.listSessions());
+            applyWcSessions(wcManagerRef.current.listSessions());
           }}
           onReject={async (id) => {
             if (wcManagerRef.current) await wcManagerRef.current.rejectProposal(id);
@@ -747,9 +819,18 @@ export default function App() {
         />
       ) : wcRequests[0] ? (
         <WcRequestModal
+          key={`${wcRequests[0].topic}-${wcRequests[0].id}`}
           request={wcRequests[0]}
-          onApprove={wcApproveRequest}
-          onReject={wcRejectRequest}
+          peerUrl={wcSessions.find((x) => x.topic === wcRequests[0].topic)?.peerUrl}
+          isNewSession={wcNewTopics.includes(wcRequests[0].topic)}
+          onApprove={async (req, password, meta) => {
+            await wcApproveRequest(req, password, meta);
+            setWcNewTopics((prev) => prev.filter((t) => t !== req.topic));
+          }}
+          onReject={async (req) => {
+            await wcRejectRequest(req);
+            setWcNewTopics((prev) => prev.filter((t) => t !== req.topic));
+          }}
         />
       ) : null}
       <nav className="bottom-nav" aria-label="Navigasi utama">
@@ -1554,36 +1635,93 @@ function AssetDetailModal({
   );
 }
 
+type HistoryTxExt = HistoryTx & {
+  is_dust?: boolean;
+  spam_label?: string;
+  from_address?: string;
+  sender_known?: boolean;
+  known_sender?: boolean;
+  usd_value?: number;
+  unusual_activity?: unknown;
+};
+
 function HistoryList({ transactions, limit }: { transactions: HistoryTx[]; limit?: number }) {
-  const rows = limit ? transactions.slice(0, limit) : transactions;
-  if (rows.length === 0) {
+  // Dust/spam disembunyikan secara default (umpan address-poisoning);
+  // toggle menampilkan terlabeli jelas. Alamat pengirim dust tidak pernah
+  // ditawarkan sebagai kontak/tujuan dan tidak diberi tombol salin.
+  const [hideDust, setHideDust] = useState(true);
+  const all = transactions as HistoryTxExt[];
+  const dustCount = all.filter((tx) => isDustTx(tx)).length;
+  const visible = hideDust ? all.filter((tx) => !isDustTx(tx)) : all;
+  const rows = limit ? visible.slice(0, limit) : visible;
+  if (all.length === 0) {
     return <p className="muted">Belum ada transaksi tercatat.</p>;
   }
   return (
     <>
-      {rows.map((tx) => (
-        <div className="row-item" key={`${tx.id}-${tx.tx_hash}`}>
-          <div className="row-main">
-            <div className="row-title">
-              {directionLabel(tx.direction)}
-              <span className="muted"> · {networkLabel(tx.network_id)}</span>
-            </div>
-            <div className="small-text">{tx.amount}</div>
-            <div className="muted small-text">
-              Fee: {tx.fee} · {fmtDate(tx.created_at)}
-            </div>
-            <div className="mono break small-text">{tx.tx_hash}</div>
-            {tx.explorer_url ? (
-              <a className="explorer-link" href={tx.explorer_url} target="_blank" rel="noreferrer">
-                Lihat di explorer <Icon d={ICONS.external} />
-              </a>
-            ) : null}
-          </div>
-          <div className="row-side">
-            <span className={txStatusClass(tx.status)}>{txStatusLabel(tx.status)}</span>
-          </div>
+      {dustCount > 0 ? (
+        <div className="dust-toggle-row">
+          <span className="muted small-text">
+            {dustCount} transaksi dust/spam {hideDust ? 'disembunyikan' : 'ditampilkan terlabeli'}.
+            Dust adalah kiriman sangat kecil dari pengirim tak dikenal untuk
+            memancingmu menyalin alamat yang mirip (address poisoning).
+          </span>
+          <button type="button" className="btn small ghost"
+            aria-pressed={!hideDust}
+            onClick={() => setHideDust((v) => !v)}>
+            {hideDust ? `Tampilkan Dust (${dustCount})` : 'Sembunyikan Dust'}
+          </button>
         </div>
-      ))}
+      ) : null}
+      {rows.length === 0 ? (
+        <p className="muted">
+          Semua transaksi tercatat adalah dust/spam dan sedang disembunyikan.
+        </p>
+      ) : rows.map((tx) => {
+        const dust = isDustTx(tx);
+        const unusual = extractUnusualActivity(tx);
+        return (
+          <div className={dust ? 'row-item dust-row' : 'row-item'} key={`${tx.id}-${tx.tx_hash}`}>
+            <div className="row-main">
+              <div className="row-title">
+                {directionLabel(tx.direction)}
+                <span className="muted"> · {networkLabel(tx.network_id)}</span>
+                {dust ? <span className="chip warn approval-chip">Dust/spam</span> : null}
+                {unusual.active ? (
+                  <span className="chip danger approval-chip">Aktivitas tidak biasa</span>
+                ) : null}
+              </div>
+              <div className="small-text">{tx.amount}</div>
+              {dust ? (
+                <div className="warn-text small-text">
+                  {dustLabel(tx)}
+                  {tx.from_address ? (
+                    <span className="block-text muted">
+                      Pengirim tak dikenal: {shortAddr(tx.from_address, 8, 6)} —
+                      jangan salin, jangan jadikan kontak/tujuan kirim.
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {unusual.active ? (
+                <div className="error small-text">{unusual.message}</div>
+              ) : null}
+              <div className="muted small-text">
+                Fee: {tx.fee} · {fmtDate(tx.created_at)}
+              </div>
+              <div className="mono break small-text">{tx.tx_hash}</div>
+              {tx.explorer_url ? (
+                <a className="explorer-link" href={tx.explorer_url} target="_blank" rel="noreferrer">
+                  Lihat di explorer <Icon d={ICONS.external} />
+                </a>
+              ) : null}
+            </div>
+            <div className="row-side">
+              <span className={txStatusClass(tx.status)}>{txStatusLabel(tx.status)}</span>
+            </div>
+          </div>
+        );
+      })}
     </>
   );
 }
@@ -1602,6 +1740,8 @@ function Dashboard({
   historyError,
   onRefreshHistory,
   onOpenHistory,
+  onOpenSecurity,
+  unusualActivity,
   onTapAsset,
 }: {
   wallets: WalletInfo[];
@@ -1617,10 +1757,17 @@ function Dashboard({
   historyError: string;
   onRefreshHistory: () => void;
   onOpenHistory: () => void;
+  onOpenSecurity: () => void;
+  unusualActivity: UnusualActivity;
   onTapAsset: (asset: PortfolioAsset) => void;
 }) {
   return (
     <>
+      <UnusualActivityBanner
+        activity={unusualActivity}
+        onOpenHistory={onOpenHistory}
+        onOpenSecurity={onOpenSecurity}
+      />
       <WalletSwitcher
         wallets={wallets}
         activeWalletId={activeWalletId}
@@ -1717,16 +1864,24 @@ function HistoryPage({
   historyError,
   onRefresh,
   onBack,
+  unusualActivity,
+  onOpenSecurity,
 }: {
   history: HistoryTx[];
   historyBusy: boolean;
   historyError: string;
   onRefresh: () => void;
   onBack: () => void;
+  unusualActivity: UnusualActivity;
+  onOpenSecurity: () => void;
 }) {
   return (
     <div className="card">
       <h2>Riwayat Transaksi</h2>
+      <UnusualActivityBanner
+        activity={unusualActivity}
+        onOpenSecurity={onOpenSecurity}
+      />
       {historyError ? <p className="error">{historyError}</p> : null}
       {historyBusy && history.length === 0 ? (
         <p className="muted">Memuat riwayat…</p>
@@ -2150,6 +2305,7 @@ function SendPage({
   const [preview, setPreview] = useState<SendPreview | null>(null);
   const [password, setPassword] = useState('');
   const [confirmed, setConfirmed] = useState(false);
+  const [guardAcks, setGuardAcks] = useState<Record<string, boolean>>({});
   const [result, setResult] = useState<SendResult | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -2184,9 +2340,26 @@ function SendPage({
   const invalidate = () => {
     setPreview(null);
     setConfirmed(false);
+    setGuardAcks({});
     setResult(null);
     setPoisonAck(false);
   };
+
+  // Signing Guard kirim: guard backend di pratinjau bila ada; fallback lokal
+  // ringkasan transfer (risiko rendah = tanpa checkbox tambahan).
+  const sendAssessment = preview
+    ? mergeGuard(normalizeBackendGuard(preview), (() => {
+        const local = analyzeCalldata({ to: preview.to, data: '0x' });
+        local.summary = {
+          function_name: `Kirim ${preview.symbol} di ${preview.network_name}`,
+          token: preview.symbol,
+          amount_display: `${preview.amount_display} ${preview.symbol}`,
+          to: preview.to,
+          native_value_display: preview.total_display,
+        };
+        return local;
+      })())
+    : null;
 
   const poisoningText = (() => {
     const w = recipientCheck?.poisoning_warning;
@@ -2566,6 +2739,14 @@ function SendPage({
           {preview.warnings.map((w, i) => (
             <p className="warn-text" key={i}>{w}</p>
           ))}
+          {sendAssessment ? (
+            <SigningGuardPanel
+              assessment={sendAssessment}
+              acks={guardAcks}
+              onAckChange={(text, checked) =>
+                setGuardAcks((prev) => ({ ...prev, [text]: checked }))}
+            />
+          ) : null}
           <label className="check-row">
             <input type="checkbox" checked={confirmed}
               onChange={(e) => setConfirmed(e.target.checked)} />
@@ -2579,11 +2760,19 @@ function SendPage({
             <input type="password" autoComplete="current-password" value={password}
               onChange={(e) => setPassword(e.target.value)} />
           </label>
-          <button type="button" className="btn primary block big"
-            disabled={!!busy || !confirmed || !password}
-            onClick={() => void execute()}>
-            {busy === 'execute' ? 'Mengirim…' : `Kirim ${preview.amount_display} ${preview.symbol}`}
-          </button>
+          {sendAssessment?.blocked ? (
+            <p className="error">
+              Pengiriman diblokir pemeriksaan keamanan. Periksa kembali alamat,
+              token, dan jaringan; jangan lanjutkan dari tautan/QR yang mencurigakan.
+            </p>
+          ) : (
+            <button type="button" className="btn primary block big"
+              disabled={!!busy || !confirmed || !password ||
+                (sendAssessment ? !guardAcksSatisfied(sendAssessment, guardAcks) : false)}
+              onClick={() => void execute()}>
+              {busy === 'execute' ? 'Mengirim…' : `Kirim ${preview.amount_display} ${preview.symbol}`}
+            </button>
+          )}
         </div>
       ) : null}
 
@@ -2649,6 +2838,7 @@ function SwapPage({ onExecuted }: { onExecuted: () => void }) {
   const [quote, setQuote] = useState<SwapQuote | null>(null);
   const [password, setPassword] = useState('');
   const [confirmed, setConfirmed] = useState(false);
+  const [guardAcks, setGuardAcks] = useState<Record<string, boolean>>({});
   const [result, setResult] = useState<SwapResult | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -2707,6 +2897,8 @@ function SwapPage({ onExecuted }: { onExecuted: () => void }) {
         amount: amount.trim(),
         slippage_bps: slippageBps,
       });
+      setGuardAcks({});
+      setConfirmed(false);
       setQuote(res);
       setConfirmed(false);
     } catch (e) {
@@ -2854,6 +3046,35 @@ function SwapPage({ onExecuted }: { onExecuted: () => void }) {
           {quote.warnings.map((w, i) => (
             <p className="warn-text" key={i}>{w}</p>
           ))}
+          {(() => {
+            const local = analyzeCalldata({ to: quote.router, data: '0x' });
+            local.summary = {
+              function_name: `Swap ${quote.symbol_in} ke ${quote.symbol_out} via ${quote.dex}`,
+              token: `${quote.symbol_in} → ${quote.symbol_out}`,
+              amount_display: `Estimasi diterima ${quote.amount_out_display} ${quote.symbol_out} (min ${quote.min_received_display})`,
+              spender: quote.needs_approval ? quote.router : undefined,
+              contract: quote.router,
+            };
+            if (quote.needs_approval) {
+              local.findings = [{
+                code: 'swap_needs_approval',
+                severity: 'warn',
+                title: 'Swap memerlukan approval token ke router',
+                detail:
+                  'Akan ada transaksi approve terpisah sebelum swap. Approval tercatat di Approval Manager; cabut di sana setelah selesai bila router tidak lagi dipakai. Bila approval yang diminta ternyata unlimited, guard akan menandainya risiko tinggi.',
+              }];
+              local.risk = 'medium';
+            }
+            const assessment = mergeGuard(normalizeBackendGuard(quote), local);
+            return (
+              <SigningGuardPanel
+                assessment={assessment}
+                acks={guardAcks}
+                onAckChange={(text, checked) =>
+                  setGuardAcks((prev) => ({ ...prev, [text]: checked }))}
+              />
+            );
+          })()}
           <label className="check-row">
             <input type="checkbox" checked={confirmed}
               onChange={(e) => setConfirmed(e.target.checked)} />
@@ -2867,11 +3088,25 @@ function SwapPage({ onExecuted }: { onExecuted: () => void }) {
             <input type="password" autoComplete="current-password" value={password}
               onChange={(e) => setPassword(e.target.value)} />
           </label>
-          <button type="button" className="btn primary block big"
-            disabled={!!busy || !confirmed || !password}
-            onClick={() => void execute()}>
-            {busy === 'execute' ? 'Menjalankan swap…' : `Swap ke ${quote.symbol_out}`}
-          </button>
+          {(() => {
+            const backend = normalizeBackendGuard(quote);
+            if (backend?.blocked) {
+              return (
+                <p className="error">
+                  Swap diblokir pemeriksaan keamanan. Minta quote ulang atau
+                  periksa router/token; jangan lanjutkan bila sumbernya mencurigakan.
+                </p>
+              );
+            }
+            return (
+              <button type="button" className="btn primary block big"
+                disabled={!!busy || !confirmed || !password ||
+                  (backend ? !guardAcksSatisfied(backend, guardAcks) : false)}
+                onClick={() => void execute()}>
+                {busy === 'execute' ? 'Menjalankan swap…' : `Swap ke ${quote.symbol_out}`}
+              </button>
+            );
+          })()}
         </div>
       ) : null}
 
@@ -2908,10 +3143,14 @@ function AiAssistant({
   relayUrl,
   onRelaySaved,
   onReviewDraft,
+  wcSessions,
+  onOpenWcSettings,
 }: {
   relayUrl: string;
   onRelaySaved: (url: string) => void;
   onReviewDraft: (draft: AiDraft) => void;
+  wcSessions: WcSessionInfo[];
+  onOpenWcSettings: () => void;
 }) {
   const [relay, setRelay] = useState<RelayStatus>({ connected: false, lastError: '' });
   const [tokens, setTokens] = useState<McpToken[]>([]);
@@ -3062,6 +3301,21 @@ function AiAssistant({
 
   return (
     <>
+      {wcSessions.length > 0 ? (
+        <div className="warn-box" role="alert">
+          <Icon d={ICONS.alert} />
+          <div>
+            <strong>{wcSessions.length} sesi WalletConnect masih aktif</strong> (
+            {wcSessions.map((x) => x.peerName).join(', ')}). dApp terhubung bisa
+            meminta tanda tangan kapan pun; putuskan sesi yang sudah tidak dipakai.
+            <div className="btn-row">
+              <button type="button" className="btn small ghost" onClick={onOpenWcSettings}>
+                Kelola Sesi WalletConnect
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div className="card">
         <h2>Status Relay MCP</h2>
         <div className="status-line">
@@ -3257,6 +3511,476 @@ function AiAssistant({
   );
 }
 
+/* ---------------- Pusat Keamanan v1.1.1 ---------------- */
+
+const SECURITY_CHECKLIST_KEY = 'nexora-security-checklist-v1';
+
+interface SecurityLocalChecks {
+  backup: boolean;
+  phraseOffline: boolean;
+  separateWallets: boolean;
+  // Anti-malware HP (edukasi, dicentang manual)
+  installResmi: boolean;
+  playProtect: boolean;
+  noAccessibility: boolean;
+  overlayClipboard: boolean;
+  phraseNoCloud: boolean;
+  androidUpdate: boolean;
+  bigWalletSeparateDevice: boolean;
+}
+
+function loadSecurityChecks(): SecurityLocalChecks {
+  try {
+    const raw = window.localStorage.getItem(SECURITY_CHECKLIST_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SecurityLocalChecks>;
+      return {
+        backup: parsed.backup === true,
+        phraseOffline: parsed.phraseOffline === true,
+        separateWallets: parsed.separateWallets === true,
+        installResmi: parsed.installResmi === true,
+        playProtect: parsed.playProtect === true,
+        noAccessibility: parsed.noAccessibility === true,
+        overlayClipboard: parsed.overlayClipboard === true,
+        phraseNoCloud: parsed.phraseNoCloud === true,
+        androidUpdate: parsed.androidUpdate === true,
+        bigWalletSeparateDevice: parsed.bigWalletSeparateDevice === true,
+      };
+    }
+  } catch {
+    // localStorage tidak tersedia: checklist lokal mulai kosong.
+  }
+  return {
+    backup: false, phraseOffline: false, separateWallets: false,
+    installResmi: false, playProtect: false, noAccessibility: false,
+    overlayClipboard: false, phraseNoCloud: false, androidUpdate: false,
+    bigWalletSeparateDevice: false,
+  };
+}
+
+function scrollToId(id: string) {
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function SecurityCenter({
+  autoLockMinutes,
+  biometric,
+  wcSessions,
+  onDisconnectWc,
+  onOpenApprovals,
+  onEnableAutoLock,
+}: {
+  autoLockMinutes: number;
+  biometric: BiometricStatus | null;
+  wcSessions: WcSessionInfo[];
+  onDisconnectWc: (topic: string) => Promise<void>;
+  onOpenApprovals: () => void;
+  onEnableAutoLock: () => Promise<void>;
+}) {
+  const [checks, setChecks] = useState<SecurityLocalChecks>(loadSecurityChecks);
+  const [approvalsInfo, setApprovalsInfo] = useState<
+    { total: number; unlimited: number } | 'error' | null
+  >(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const [error, setError] = useState('');
+  const [showEmergency, setShowEmergency] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    bridge.listApprovals()
+      .then((res) => {
+        if (!alive) return;
+        const list = res.approvals ?? [];
+        setApprovalsInfo({
+          total: list.length,
+          unlimited: list.filter((a) => a.unlimited).length,
+        });
+      })
+      .catch(() => { if (alive) setApprovalsInfo('error'); });
+    return () => { alive = false; };
+  }, []);
+
+  const setCheck = (key: keyof SecurityLocalChecks, value: boolean) => {
+    setChecks((prev) => {
+      const next = { ...prev, [key]: value };
+      try {
+        window.localStorage.setItem(SECURITY_CHECKLIST_KEY, JSON.stringify(next));
+      } catch {
+        // tetap tampil selama sesi ini
+      }
+      return next;
+    });
+  };
+
+  const disconnectAll = async () => {
+    setBusy('dc-all'); setError(''); setMsg('');
+    try {
+      for (const session of wcSessions) {
+        await onDisconnectWc(session.topic);
+      }
+      setMsg('Semua sesi WalletConnect diputuskan. dApp harus pairing ulang untuk terhubung lagi.');
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const autoLockOk = autoLockMinutes > 0;
+  const biometricOk = biometric?.enabled === true;
+  const wcOk = wcSessions.length === 0;
+  const approvalsOk =
+    approvalsInfo !== null && approvalsInfo !== 'error' && approvalsInfo.unlimited === 0;
+  const scored: boolean[] = [
+    autoLockOk,
+    wcOk,
+    checks.backup,
+    checks.phraseOffline,
+    checks.separateWallets,
+    checks.installResmi,
+    checks.playProtect,
+    checks.noAccessibility,
+    checks.overlayClipboard,
+    checks.phraseNoCloud,
+    checks.androidUpdate,
+    checks.bigWalletSeparateDevice,
+  ];
+  if (biometric?.available) scored.push(biometricOk);
+  if (approvalsInfo !== null && approvalsInfo !== 'error') scored.push(approvalsOk);
+  const doneCount = scored.filter(Boolean).length;
+
+  const item = (
+    ok: boolean | null,
+    title: string,
+    detail: React.ReactNode,
+    action?: React.ReactNode,
+  ) => (
+    <div className="security-item">
+      <span className={`security-check ${ok === true ? 'ok' : ok === false ? 'warn' : 'na'}`}
+        aria-hidden="true">
+        {ok === true ? '✓' : ok === false ? '!' : '–'}
+      </span>
+      <div className="security-item-main">
+        <strong>{title}</strong>
+        <div className="muted small-text">{detail}</div>
+        {action ? <div className="btn-row">{action}</div> : null}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="card" id="pusat-keamanan">
+      <h2>Pusat Keamanan</h2>
+      <p className="muted small-text">
+        Checklist dari status aplikasi saat ini ({doneCount}/{scored.length} terpenuhi).
+        Item edukasi dicentang manual dan hanya tersimpan lokal di perangkat ini —
+        centang bukan bukti ke server mana pun.
+      </p>
+      {error ? <p className="error">{error}</p> : null}
+      {msg ? <p className="ok-text">{msg}</p> : null}
+
+      {item(
+        autoLockOk,
+        'Auto-lock wallet',
+        autoLockOk
+          ? `Aktif: wallet terkunci setelah ${autoLockMinutes} menit tanpa aktivitas.`
+          : 'Nonaktif. Wallet yang terbuka bisa dipakai siapa pun yang memegang HP-mu.',
+        autoLockOk ? (
+          <button type="button" className="btn small ghost"
+            onClick={() => scrollToId('keamanan-dasar')}>
+            Ubah Auto-lock
+          </button>
+        ) : (
+          <button type="button" className="btn small primary" disabled={busy === 'autolock'}
+            onClick={async () => {
+              setBusy('autolock'); setError('');
+              try {
+                await onEnableAutoLock();
+                setMsg('Auto-lock diaktifkan: 5 menit.');
+              } catch (e) {
+                setError(errText(e));
+              } finally {
+                setBusy('');
+              }
+            }}>
+            {busy === 'autolock' ? 'Mengaktifkan…' : 'Aktifkan Auto-lock 5 Menit'}
+          </button>
+        ),
+      )}
+
+      {item(
+        biometric === null ? null : biometric.available ? biometricOk : null,
+        'Unlock biometrik',
+        biometric === null
+          ? 'Memeriksa ketersediaan biometrik…'
+          : !biometric.available
+            ? 'Tidak tersedia di perangkat ini. Kata sandi vault yang kuat tetap wajib.'
+            : biometric.enabled
+              ? 'Aktif di perangkat ini. Kata sandi tetap diperlukan untuk tanda tangan.'
+              : 'Tersedia tapi belum aktif. Aktifkan agar membuka wallet tidak selalu mengetik kata sandi di tempat umum.',
+        biometric?.available && !biometric.enabled ? (
+          <button type="button" className="btn small ghost"
+            onClick={() => scrollToId('keamanan-dasar')}>
+            Aktifkan Biometrik
+          </button>
+        ) : undefined,
+      )}
+
+      {item(
+        wcOk,
+        'Sesi WalletConnect (dApp)',
+        wcOk
+          ? 'Tidak ada sesi dApp aktif.'
+          : `${wcSessions.length} sesi aktif: ${wcSessions.map((x) => x.peerName).join(', ')}. Sesi aktif bisa meminta tanda tangan kapan pun.`,
+        wcOk ? (
+          <button type="button" className="btn small ghost"
+            onClick={() => scrollToId('walletconnect')}>
+            Lihat WalletConnect
+          </button>
+        ) : (
+          <>
+            <button type="button" className="btn small danger" disabled={busy === 'dc-all'}
+              onClick={() => void disconnectAll()}>
+              {busy === 'dc-all' ? 'Memutuskan…' : 'Putuskan Semua Sesi'}
+            </button>
+            <button type="button" className="btn small ghost"
+              onClick={() => scrollToId('walletconnect')}>
+              Daftar Sesi
+            </button>
+          </>
+        ),
+      )}
+
+      {item(
+        approvalsInfo === null || approvalsInfo === 'error' ? null : approvalsOk,
+        'Approval token (izin spender)',
+        approvalsInfo === null
+          ? 'Memeriksa approval tercatat/router dikenal…'
+          : approvalsInfo === 'error'
+            ? 'Approval belum terbaca dari jaringan. Buka Approval Manager untuk memeriksa ulang.'
+            : approvalsInfo.total === 0
+              ? 'Tidak ada approval tercatat/router dikenal yang aktif.'
+              : `${approvalsInfo.total} approval aktif, ${approvalsInfo.unlimited} di antaranya UNLIMITED. Cabut yang tidak lagi dipakai — approval unlimited adalah jalan drain paling umum.`,
+        <button type="button" className="btn small ghost" onClick={onOpenApprovals}>
+          Buka Approval Manager
+        </button>,
+      )}
+
+      <div className="security-item">
+        <span className={`security-check ${checks.backup ? 'ok' : 'warn'}`} aria-hidden="true">
+          {checks.backup ? '✓' : '!'}
+        </span>
+        <div className="security-item-main">
+          <strong>Backup terenkripsi</strong>
+          <div className="muted small-text">
+            Ekspor backup terenkripsi dan simpan file + kata sandi backup di
+            tempat terpisah. Tanpa backup/frasa, HP hilang berarti aset hilang.
+          </div>
+          <label className="check-row">
+            <input type="checkbox" checked={checks.backup}
+              onChange={(e) => setCheck('backup', e.target.checked)} />
+            <span>Saya sudah ekspor backup dan menyimpannya terpisah dari kata sandinya.</span>
+          </label>
+          <div className="btn-row">
+            <button type="button" className="btn small ghost"
+              onClick={() => scrollToId('backup-terenkripsi')}>
+              Ke Ekspor Backup
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="security-item">
+        <span className={`security-check ${checks.phraseOffline ? 'ok' : 'warn'}`} aria-hidden="true">
+          {checks.phraseOffline ? '✓' : '!'}
+        </span>
+        <div className="security-item-main">
+          <strong>Frasa pemulihan offline</strong>
+          <div className="muted small-text">
+            Frasa hanya ditulis di kertas/media offline. Jangan foto, jangan
+            simpan di cloud/chat/catatan HP, dan jangan pernah ketik frasa di
+            situs/dApp mana pun — dApp sah tidak pernah memintanya.
+          </div>
+          <label className="check-row">
+            <input type="checkbox" checked={checks.phraseOffline}
+              onChange={(e) => setCheck('phraseOffline', e.target.checked)} />
+            <span>Frasa saya tersimpan offline dan tidak pernah saya ketik di situs mana pun.</span>
+          </label>
+        </div>
+      </div>
+
+      <div className="security-item">
+        <span className={`security-check ${checks.separateWallets ? 'ok' : 'warn'}`} aria-hidden="true">
+          {checks.separateWallets ? '✓' : '!'}
+        </span>
+        <div className="security-item-main">
+          <strong>Wallet dApp terpisah dari wallet simpan</strong>
+          <div className="muted small-text">
+            Pakai satu wallet kecil khusus dApp/swap dan wallet lain untuk
+            simpanan yang tidak pernah terhubung ke dApp. Bila wallet dApp kena
+            drain, simpanan utama tetap aman.
+          </div>
+          <label className="check-row">
+            <input type="checkbox" checked={checks.separateWallets}
+              onChange={(e) => setCheck('separateWallets', e.target.checked)} />
+            <span>Saya memakai wallet terpisah untuk dApp dan simpanan.</span>
+          </label>
+          <div className="btn-row">
+            <button type="button" className="btn small ghost"
+              onClick={() => scrollToId('kelola-wallet')}>
+              Kelola Wallet
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <h3 className="subhead">Anti-Malware HP</h3>
+      <p className="muted small-text">
+        Banyak kasus drain berawal dari malware di HP korban (aplikasi palsu,
+        izin Accessibility, overlay layar login palsu, clipboard diganti).
+        Aplikasi ini <strong>tidak bisa mendeteksi malware secara pasti</strong> —
+        checklist ini edukasi pencegahan yang kamu centang sendiri setelah
+        memeriksanya di pengaturan Android.
+      </p>
+      <div className="security-item">
+        <span className="security-check ok" aria-hidden="true">✓</span>
+        <div className="security-item-main">
+          <strong>Anti-screenshot/overlay aplikasi ini: AKTIF</strong>
+          <div className="muted small-text">
+            NEXORA Wallet memakai FLAG_SECURE: screenshot, rekam layar, dan
+            thumbnail aplikasi terakhir diblokir sistem, sehingga overlay/
+            perekam tidak bisa mengintip layar wallet semudah aplikasi biasa.
+            Ini perlindungan sebagian — malware dengan izin Accessibility tetap
+            berbahaya, jadi item di bawah tetap penting.
+          </div>
+        </div>
+      </div>
+      {([
+        ['installResmi', 'Hanya install dari sumber resmi',
+          'Install aplikasi wallet hanya dari sumber resmi/pengembangnya. Untuk APK langsung, verifikasi nama paket dan tanda tangan (signature) sama dengan rilis resmi sebelum memasang; APK dari grup chat/tautan acak adalah jalur malware paling umum.'],
+        ['playProtect', 'Play Protect aktif',
+          'Pastikan Google Play Protect menyala (Play Store → profil → Play Protect) dan tidak ada peringatan aplikasi berbahaya yang diabaikan.'],
+        ['noAccessibility', 'Tidak memberi izin Accessibility ke aplikasi tak dikenal',
+          'Izin Accessibility bisa membaca layar, menekan tombol, dan mengisi formulir atas namamu. Hanya beri ke aplikasi yang benar-benar kamu kenal dan butuhkan; cabut dari aplikasi lain di Pengaturan Android → Aksesibilitas.'],
+        ['overlayClipboard', 'Waspada overlay palsu & clipboard hijacking',
+          'Layar login/frasa yang tiba-tiba muncul di atas aplikasi lain bisa overlay palsu. Clipboard juga bisa diganti malware: setelah menempel alamat tujuan, selalu periksa ulang alamat lengkapnya sebelum pratinjau — jangan hanya cek awal/akhir.'],
+        ['phraseNoCloud', 'Frasa tidak disimpan di galeri/catatan/cloud',
+          'Jangan foto frasa, jangan simpan di galeri, aplikasi catatan, chat, email, atau cloud. Malware dan akun cloud yang bocor membaca semuanya. Kertas offline tetap yang teraman.'],
+        ['androidUpdate', 'Android & aplikasi terupdate',
+          'Pasang update keamanan Android dan aplikasi resmi secara berkala; celah lama adalah pintu malware.'],
+        ['bigWalletSeparateDevice', 'Wallet simpan besar terpisah dari HP harian',
+          'Simpanan besar sebaiknya di wallet yang jarang dibuka dan tidak dipakai dApp di HP harian yang penuh aplikasi. HP harian cukup memegang wallet kecil untuk transaksi.'],
+      ] as [keyof SecurityLocalChecks, string, string][]).map(([key, title, detail]) => (
+        <div className="security-item" key={key}>
+          <span className={`security-check ${checks[key] ? 'ok' : 'warn'}`} aria-hidden="true">
+            {checks[key] ? '✓' : '!'}
+          </span>
+          <div className="security-item-main">
+            <strong>{title}</strong>
+            <div className="muted small-text">{detail}</div>
+            <label className="check-row">
+              <input type="checkbox" checked={checks[key]}
+                onChange={(e) => setCheck(key, e.target.checked)} />
+              <span>Sudah saya periksa/lakukan di HP ini.</span>
+            </label>
+          </div>
+        </div>
+      ))}
+      <div className="emergency-guide">
+        <strong>Curiga HP terinfeksi malware?</strong>
+        <ol className="plain-list">
+          <li>
+            <strong>Jangan buka wallet dan jangan ketik frasa/kata sandi di HP itu.</strong>{' '}
+            Malware bisa merekam ketikan dan layar.
+          </li>
+          <li>
+            <strong>Pindahkan dana dari perangkat bersih</strong> memakai frasa
+            pemulihan: buat/impor wallet di perangkat tepercaya, lalu kirim aset
+            ke wallet baru berfrasa baru. Anggap frasa lama bocor.
+          </li>
+          <li>
+            Setelah dana aman, <strong>reset pabrik HP yang dicurigai</strong>,
+            pasang ulang hanya aplikasi resmi, dan jangan pulihkan APK dari
+            backup lama.
+          </li>
+          <li>
+            Ganti kata sandi email/akun penting dari perangkat bersih dan
+            aktifkan verifikasi dua langkah.
+          </li>
+        </ol>
+      </div>
+
+      <h3 className="subhead">Panduan Darurat</h3>
+      <button type="button" className="btn danger block"
+        aria-expanded={showEmergency}
+        onClick={() => setShowEmergency((v) => !v)}>
+        <Icon d={ICONS.alert} />
+        {showEmergency ? 'Tutup Panduan' : 'Wallet Terindikasi Bocor — Apa yang Harus Dilakukan?'}
+      </button>
+      {showEmergency ? (
+        <div className="emergency-guide">
+          <ol className="plain-list">
+            <li>
+              <strong>Jangan panik dan jangan percaya “tim recovery”.</strong>{' '}
+              Siapa pun yang meminta frasa pemulihan/kunci privat untuk
+              “menyelamatkan” aset adalah penipu. Jangan klik tautan pemulihan
+              dari DM/komentar.
+            </li>
+            <li>
+              <strong>Buat wallet BARU di perangkat yang bersih</strong> (HP lain
+              yang tepercaya bila ada, atau aplikasi resmi yang baru dipasang),
+              dengan frasa pemulihan baru yang ditulis offline. Jangan pakai
+              frasa lama lagi — anggap bocor permanen.
+            </li>
+            <li>
+              <strong>Pindahkan aset tersisa ke wallet baru secepatnya</strong>,
+              mulai dari nilai terbesar. Bila perlu fee native di wallet lama,
+              kirim secukupnya dan langsung pindahkan tokennya dalam satu
+              rangkaian — bot penyapu (sweeper) bisa mengambil fee/aset yang
+              baru masuk ke wallet bocor, jadi jangan biarkan saldo mengendap di sana.
+            </li>
+            <li>
+              <strong>Putuskan semua sesi WalletConnect</strong> dan{' '}
+              <strong>cabut approval</strong> di Approval Manager untuk wallet
+              lama, terutama yang UNLIMITED dan dari dApp tak dikenal.
+            </li>
+            <li>
+              <strong>Berhenti memakai wallet lama.</strong> Alamat lama tetap
+              bisa menerima kiriman, tetapi apa pun yang masuk bisa disapu.
+              Beri tahu pengirim rutinmu alamat baru lewat jalur yang aman.
+            </li>
+            <li>
+              <strong>Kenali sumber bocornya.</strong> Approval EVM yang jahat
+              hanya bisa memindahkan token EVM yang di-approve — ia{' '}
+              <strong>tidak bisa memindahkan BTC</strong> (atau LTC/SOL/TRX
+              native). Bila BTC ikut hilang bersamaan dengan aset lain, itu
+              indikasi kuat frasa pemulihan/kunci privat bocor (pernah diketik
+              di situs palsu, difoto, atau perangkat terinfeksi), bukan sekadar
+              approval jahat. Ganti kata sandi penting lain dari perangkat bersih.
+            </li>
+          </ol>
+          <div className="btn-row">
+            {wcSessions.length > 0 ? (
+              <button type="button" className="btn small danger" disabled={busy === 'dc-all'}
+                onClick={() => void disconnectAll()}>
+                {busy === 'dc-all' ? 'Memutuskan…' : 'Putuskan Semua Sesi WC'}
+              </button>
+            ) : null}
+            <button type="button" className="btn small ghost" onClick={onOpenApprovals}>
+              Cabut Approval
+            </button>
+            <button type="button" className="btn small ghost"
+              onClick={() => scrollToId('kelola-wallet')}>
+              Buat Wallet Baru
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function Settings({
   settings,
   relayUrl,
@@ -3269,6 +3993,7 @@ function Settings({
   onSwitchWallet,
   onWalletChanged,
   onBackupImported,
+  onOpenApprovals,
   wcProjectId,
   wcStatus,
   wcError,
@@ -3288,6 +4013,7 @@ function Settings({
   onSwitchWallet: (wallet: WalletInfo, password: string) => Promise<void>;
   onWalletChanged: () => Promise<void>;
   onBackupImported: () => Promise<void>;
+  onOpenApprovals: () => void;
   wcProjectId: string;
   wcStatus: WcStatus;
   wcError: string;
@@ -3304,6 +4030,9 @@ function Settings({
   );
   const [biometric, setBiometric] = useState<BiometricStatus | null>(null);
   const [bioPassword, setBioPassword] = useState('');
+  const [trongridDraft, setTrongridDraft] = useState('');
+  const [trongridMsg, setTrongridMsg] = useState('');
+  const [trongridError, setTrongridError] = useState('');
 
   useEffect(() => {
     setRpcDrafts({ ...(settings?.rpc_urls ?? {}) });
@@ -3397,11 +4126,44 @@ function Settings({
     }
   };
 
+  const trongridKeySaved =
+    ((settings as (WalletSettings & { trongrid_api_key?: string }) | null)
+      ?.trongrid_api_key ?? '').trim().length > 0;
+
+  const saveTrongridKey = async (apiKey: string) => {
+    setBusy(apiKey ? 'trongrid-save' : 'trongrid-clear');
+    setTrongridError(''); setTrongridMsg('');
+    try {
+      const setKey = (bridge as unknown as {
+        setTrongridApiKey?: (key: string) => Promise<unknown>;
+      }).setTrongridApiKey;
+      if (typeof setKey !== 'function') {
+        throw new Error(
+          'Penyimpanan TronGrid API Key belum tersedia di build ini. Perbarui aplikasi; saldo TRC-20 tetap memakai batas publik TronGrid.',
+        );
+      }
+      await setKey(apiKey);
+      setTrongridDraft('');
+      onSettingsChange(
+        { trongrid_api_key: apiKey } as Partial<WalletSettings>,
+      );
+      setTrongridMsg(
+        apiKey
+          ? 'TronGrid API Key tersimpan lokal di perangkat ini. Refresh token TRC-20 untuk memakainya.'
+          : 'TronGrid API Key dihapus. Aplikasi kembali memakai batas publik TronGrid.',
+      );
+    } catch (e) {
+      setTrongridError(errText(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
   const rpcEntries = Object.entries(settings?.rpc_urls ?? {});
 
   return (
     <>
-      <div className="card">
+      <div className="card" id="keamanan-dasar">
         <h2>Keamanan</h2>
         <button type="button" className="btn danger block" onClick={onLock}>
           <Icon d={ICONS.lock} /> Kunci Wallet Sekarang
@@ -3466,6 +4228,15 @@ function Settings({
         {error ? <p className="error">{error}</p> : null}
         {msg ? <p className="ok-text">{msg}</p> : null}
       </div>
+
+      <SecurityCenter
+        autoLockMinutes={autoLockMinutes}
+        biometric={biometric}
+        wcSessions={wcSessions}
+        onDisconnectWc={onWcDisconnect}
+        onOpenApprovals={onOpenApprovals}
+        onEnableAutoLock={() => saveAutoLock(5)}
+      />
 
       <WalletManager
         wallets={wallets}
@@ -3532,6 +4303,52 @@ function Settings({
           RPC pihak ketiga dapat melihat alamat publik dan alamat IP-mu saat saldo
           dibaca. Gunakan endpoint yang kamu percaya.
         </p>
+
+        <h3 className="subhead">TronGrid API Key (Opsional)</h3>
+        <div className="status-line">
+          <span className={trongridKeySaved ? 'dot ok' : 'dot off'} />
+          <span>
+            {trongridKeySaved
+              ? 'API key terisi dan tersimpan lokal di perangkat ini.'
+              : 'Belum diisi — memakai batas publik TronGrid (bisa kena batas 429 saat ramai).'}
+          </span>
+        </div>
+        <p className="muted small-text">
+          API key gratis dari{' '}
+          <a className="explorer-link" href="https://www.trongrid.io/"
+            target="_blank" rel="noreferrer">
+            trongrid.io <Icon d={ICONS.external} />
+          </a>{' '}
+          menaikkan batas permintaan saat membaca saldo TRX/TRC-20, jadi error
+          “server sibuk/429” jauh lebih jarang. Key hanya tersimpan lokal di
+          perangkat ini, tidak ikut backup terenkripsi, dan tidak pernah
+          ditampilkan kembali. Jangan bagikan key ini ke siapa pun.
+        </p>
+        <label className="field">
+          <span>TronGrid API Key</span>
+          <input type="password" autoComplete="off" autoCapitalize="none"
+            autoCorrect="off" spellCheck={false}
+            value={trongridDraft}
+            onChange={(e) => setTrongridDraft(e.target.value)}
+            placeholder={trongridKeySaved
+              ? 'Sudah terisi — isi untuk mengganti'
+              : 'Tempel API key dari trongrid.io'} />
+        </label>
+        {trongridError ? <p className="error">{trongridError}</p> : null}
+        {trongridMsg ? <p className="ok-text">{trongridMsg}</p> : null}
+        <div className="btn-row">
+          <button type="button" className="btn primary"
+            disabled={!!busy || !trongridDraft.trim()}
+            onClick={() => void saveTrongridKey(trongridDraft.trim())}>
+            {busy === 'trongrid-save' ? 'Menyimpan…' : 'Simpan API Key'}
+          </button>
+          {trongridKeySaved ? (
+            <button type="button" className="btn danger-ghost" disabled={!!busy}
+              onClick={() => void saveTrongridKey('')}>
+              {busy === 'trongrid-clear' ? 'Menghapus…' : 'Hapus API Key'}
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <ContactsSection />

@@ -11,8 +11,8 @@ export NDK_HOME="$ANDROID_NDK_HOME"
 
 echo "==> Build Rust wallet-ffi (aarch64-linux-android, release)"
 mkdir -p android/app/src/main/jniLibs/arm64-v8a
-cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs \
-  build --manifest-path rust/Cargo.toml -p wallet-ffi --release
+(cd rust && cargo ndk -t arm64-v8a -o ../android/app/src/main/jniLibs \
+  build -p wallet-ffi --release)
 ls -lh android/app/src/main/jniLibs/arm64-v8a/
 
 # Cek undefined symbols .so (pelajaran XMR Miner v0.1.0: __clear_cache

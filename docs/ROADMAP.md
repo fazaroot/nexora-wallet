@@ -1,6 +1,6 @@
 # Roadmap & Status Phase
 
-Status per v1.0.0. "Berfungsi" berarti kode nyata terhubung dan
+Status per v1.0.1. "Berfungsi" berarti kode nyata terhubung dan
 teruji unit/build; bukti perangkat POCO M6 dicatat terpisah dan
 tidak diklaim sebelum Astr menguji.
 
@@ -18,13 +18,13 @@ tidak diklaim sebelum Astr menguji.
 ## Belum terbukti di POCO M6
 
 - Install + buat/impor wallet + unlock (password dan biometrik).
-- Balance nyata semua jaringan di jaringan seluler Astr.
+- Balance nyata semua jaringan di jaringan seluler Astr (v1.0.0: BTC/LTC/BNB/SOL/TRX/USDT BEP-20 terbaca; ETH/POL gagal karena RPC default mati — diperbaiki v1.0.1, menunggu tes ulang).
 - Kirim testnet Sepolia/BSC Testnet, lalu mainnet jumlah kecil.
 - Swap quote + approval + swap jumlah kecil di BSC.
 - Relay MCP: HP online, Muse memanggil tools, draft muncul.
 - Auto-lock, FLAG_SECURE, performa Argon2id unlock.
 
-## Di luar scope v1.0.0
+## Di luar scope v1.0.1
 
 - Hardware wallet, multisig, account abstraction.
 - NFT, staking, bridge.

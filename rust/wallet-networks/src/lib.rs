@@ -69,7 +69,7 @@ pub const NETWORKS: &[Network] = &[
         derivation_path: "m/44'/60'/0'/0/0",
         explorer_tx_url: "https://etherscan.io/tx/",
         explorer_address_url: "https://etherscan.io/address/",
-        default_rpc_url: Some("https://eth.llamarpc.com"),
+        default_rpc_url: Some("https://ethereum-rpc.publicnode.com"),
     },
     Network {
         id: "bnb",
@@ -93,7 +93,7 @@ pub const NETWORKS: &[Network] = &[
         derivation_path: "m/44'/60'/0'/0/0",
         explorer_tx_url: "https://polygonscan.com/tx/",
         explorer_address_url: "https://polygonscan.com/address/",
-        default_rpc_url: Some("https://polygon-rpc.com"),
+        default_rpc_url: Some("https://polygon-bor-rpc.publicnode.com"),
     },
     Network {
         id: "solana",
@@ -129,7 +129,7 @@ pub const NETWORKS: &[Network] = &[
         derivation_path: "m/44'/60'/0'/0/0",
         explorer_tx_url: "https://sepolia.etherscan.io/tx/",
         explorer_address_url: "https://sepolia.etherscan.io/address/",
-        default_rpc_url: Some("https://rpc.sepolia.org"),
+        default_rpc_url: Some("https://ethereum-sepolia-rpc.publicnode.com"),
     },
     Network {
         id: "bsc-testnet",
@@ -290,5 +290,92 @@ pub fn utxo_api_base(id: &str) -> Option<&'static str> {
         "bitcoin" => Some("https://mempool.space/api"),
         "litecoin" => Some("https://litecoinspace.org/api"),
         _ => None,
+    }
+}
+
+/// RPC cadangan publik per jaringan, dicoba otomatis bila RPC utama
+/// gagal (HTTP error/timeout/rate-limit/tenant disabled). Semua
+/// endpoint ini diverifikasi live 2026-12-29.
+pub fn fallback_rpc_urls(id: &str) -> &'static [&'static str] {
+    match id {
+        "bitcoin" => &["https://blockstream.info/api"],
+        "ethereum" => &["https://eth.drpc.org"],
+        "bnb" => &[
+            "https://bsc-rpc.publicnode.com",
+            "https://bsc-dataseed1.defibit.io",
+        ],
+        "polygon" => &["https://polygon.drpc.org"],
+        "solana" => &["https://solana-rpc.publicnode.com"],
+        "sepolia" => &["https://sepolia.drpc.org"],
+        "bsc-testnet" => &[
+            "https://bsc-testnet-rpc.publicnode.com",
+            "https://bsc-testnet.drpc.org",
+        ],
+        _ => &[],
+    }
+}
+
+/// Default lama v1.0.0 yang sudah mati/ditolak. Bila setting tersimpan
+/// persis sama dengan nilai ini, anggap itu default lama (bukan pilihan
+/// sadar pengguna) dan migrasikan ke default baru.
+pub fn migrated_rpc_url(network_id: &str, stored: &str) -> Option<&'static str> {
+    let stored = stored.trim().trim_end_matches('/');
+    let dead: &[&str] = match network_id {
+        "ethereum" => &["https://eth.llamarpc.com"],
+        "polygon" => &["https://polygon-rpc.com"],
+        "sepolia" => &["https://rpc.sepolia.org"],
+        _ => &[],
+    };
+    if dead.contains(&stored) {
+        network_by_id(network_id).and_then(|n| n.default_rpc_url)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_live_endpoints_not_dead_ones() {
+        assert_eq!(
+            network_by_id("ethereum").unwrap().default_rpc_url,
+            Some("https://ethereum-rpc.publicnode.com")
+        );
+        assert_eq!(
+            network_by_id("polygon").unwrap().default_rpc_url,
+            Some("https://polygon-bor-rpc.publicnode.com")
+        );
+        assert_eq!(
+            network_by_id("sepolia").unwrap().default_rpc_url,
+            Some("https://ethereum-sepolia-rpc.publicnode.com")
+        );
+        for n in NETWORKS {
+            let url = n.default_rpc_url.unwrap_or("");
+            assert!(!url.contains("llamarpc") && !url.contains("polygon-rpc.com"));
+        }
+    }
+
+    #[test]
+    fn evm_networks_have_fallbacks() {
+        for id in ["ethereum", "bnb", "polygon", "sepolia", "bsc-testnet", "solana"] {
+            assert!(!fallback_rpc_urls(id).is_empty(), "{id} tanpa fallback");
+        }
+    }
+
+    #[test]
+    fn dead_default_migrates_custom_kept() {
+        assert_eq!(
+            migrated_rpc_url("ethereum", "https://eth.llamarpc.com"),
+            Some("https://ethereum-rpc.publicnode.com")
+        );
+        assert_eq!(
+            migrated_rpc_url("polygon", "https://polygon-rpc.com/"),
+            Some("https://polygon-bor-rpc.publicnode.com")
+        );
+        // RPC custom pilihan pengguna tidak diubah.
+        assert_eq!(migrated_rpc_url("ethereum", "https://rpc.saya.example"), None);
+        assert_eq!(migrated_rpc_url("bnb", "https://eth.llamarpc.com"), None);
     }
 }

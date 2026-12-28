@@ -92,11 +92,23 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// URL RPC/API efektif untuk jaringan (setting pengguna > default).
+    /// URL RPC/API utama efektif (setting pengguna > default).
+    /// Setting yang persis sama dengan default lama v1.0.0 yang sudah
+    /// mati dimigrasikan otomatis ke default baru dan disimpan, supaya
+    /// install-over langsung sembuh tanpa utak-atik Pengaturan.
     pub fn rpc_url(&self, network_id: &str) -> WalletResult<String> {
         if let Some(custom) = self.storage.get_setting(&format!("rpc_{network_id}"))? {
-            if !custom.trim().is_empty() {
-                return Ok(custom);
+            let custom = custom.trim();
+            if !custom.is_empty() {
+                if let Some(migrated) =
+                    wallet_networks::migrated_rpc_url(network_id, custom)
+                {
+                    let _ = self
+                        .storage
+                        .set_setting(&format!("rpc_{network_id}"), migrated);
+                    return Ok(migrated.to_string());
+                }
+                return Ok(custom.to_string());
             }
         }
         if let Some(base) = wallet_networks::utxo_api_base(network_id) {
@@ -108,6 +120,19 @@ impl App {
             .ok_or_else(|| {
                 WalletError::InvalidInput(format!("tidak ada RPC default untuk {network_id}"))
             })
+    }
+
+    /// Daftar RPC untuk dicoba berurutan: utama (custom pengguna bila
+    /// ada) lalu cadangan publik. Custom tetap dihormati sebagai utama.
+    pub fn rpc_urls(&self, network_id: &str) -> WalletResult<Vec<String>> {
+        let primary = self.rpc_url(network_id)?;
+        let mut urls = vec![primary];
+        for fallback in wallet_networks::fallback_rpc_urls(network_id) {
+            if !urls.iter().any(|u| u == fallback) {
+                urls.push(fallback.to_string());
+            }
+        }
+        Ok(urls)
     }
 
     pub fn addresses_for_seed(&self, seed: &[u8; 64]) -> WalletResult<Vec<AddressEntry>> {
@@ -681,5 +706,48 @@ mod tests {
         assert!(app
             .handle_command(&json!({"cmd": "set_rpc_url", "network_id": "bnb", "url": "http://jahat.example.com"}))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod rpc_migration_tests {
+    use super::*;
+
+    #[test]
+    fn dead_default_setting_migrates_on_read() {
+        let app = App::in_memory();
+        app.storage
+            .set_setting("rpc_ethereum", "https://eth.llamarpc.com")
+            .unwrap();
+        app.storage
+            .set_setting("rpc_polygon", "https://polygon-rpc.com")
+            .unwrap();
+        assert_eq!(
+            app.rpc_url("ethereum").unwrap(),
+            "https://ethereum-rpc.publicnode.com"
+        );
+        assert_eq!(
+            app.rpc_url("polygon").unwrap(),
+            "https://polygon-bor-rpc.publicnode.com"
+        );
+        // Migrasi tersimpan, bukan hanya di memori.
+        assert_eq!(
+            app.storage.get_setting("rpc_ethereum").unwrap().as_deref(),
+            Some("https://ethereum-rpc.publicnode.com")
+        );
+    }
+
+    #[test]
+    fn custom_rpc_kept_and_first_with_fallbacks() {
+        let app = App::in_memory();
+        app.storage
+            .set_setting("rpc_ethereum", "https://rpc.saya.example")
+            .unwrap();
+        let urls = app.rpc_urls("ethereum").unwrap();
+        assert_eq!(urls[0], "https://rpc.saya.example");
+        assert!(urls.len() >= 2, "fallback publik tetap disiapkan");
+        let polygon = app.rpc_urls("polygon").unwrap();
+        assert_eq!(polygon[0], "https://polygon-bor-rpc.publicnode.com");
+        assert_eq!(polygon[1], "https://polygon.drpc.org");
     }
 }

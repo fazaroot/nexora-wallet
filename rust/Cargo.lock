@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-bitcoin"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bech32",
  "hex",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-crypto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-evm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "alloy-primitives",
  "hex",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-ffi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "hex",
  "jni",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-litecoin"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "wallet-bitcoin",
  "wallet-core",
@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "hex",
  "rand 0.8.8",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-networks"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "wallet-core",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-security"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "wallet-core",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-solana"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bs58",
  "ed25519-dalek",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-swap"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "wallet-core",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-token-manager"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "wallet-core",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-tron"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bs58",
  "hex",

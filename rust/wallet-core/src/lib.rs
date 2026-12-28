@@ -26,6 +26,7 @@ pub enum WalletError {
     DuplicateToken(String),
     NotFound(String),
     PermissionDenied(String),
+    Network(String),
     Storage(String),
     Crypto(String),
 }
@@ -46,6 +47,7 @@ impl fmt::Display for WalletError {
             WalletError::DuplicateToken(m) => write!(f, "Token sudah terdaftar: {m}"),
             WalletError::NotFound(m) => write!(f, "Tidak ditemukan: {m}"),
             WalletError::PermissionDenied(m) => write!(f, "Izin ditolak: {m}"),
+            WalletError::Network(m) => write!(f, "{m}"),
             WalletError::Storage(m) => write!(f, "Penyimpanan lokal gagal: {m}"),
             WalletError::Crypto(m) => write!(f, "Operasi kriptografi gagal: {m}"),
         }
@@ -189,5 +191,56 @@ mod amount_tests {
         assert_eq!(format_units("1", 6), "0.000001");
         assert_eq!(format_units("10000000", 6), "10");
         assert_eq!(format_units("0", 18), "0");
+    }
+}
+
+/// Bersihkan pesan error dari pihak eksternal (RPC/API) sebelum
+/// ditampilkan: buang tag HTML, ratakan whitespace, potong 160 karakter.
+/// Body HTML/JSON mentah tidak boleh bocor ke UI.
+pub fn sanitize_external_error(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = collapsed.trim_matches(|c| c == '{' || c == '}' || c == '"' || c == ' ');
+    if cleaned.chars().count() > 160 {
+        let truncated: String = cleaned.chars().take(157).collect();
+        format!("{}…", truncated.trim_end())
+    } else if cleaned.is_empty() {
+        "error tidak dikenal dari server".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn html_body_never_leaks() {
+        let raw = "<!DOCTYPE html> <html class=\"no-js\"><head><title>525</title></head><body>error</body></html>";
+        let clean = sanitize_external_error(raw);
+        assert!(!clean.contains('<') && !clean.contains('>'));
+        assert!(clean.chars().count() <= 160);
+    }
+
+    #[test]
+    fn long_json_truncated() {
+        let raw = format!("{{\"error\":\"{}\"}}", "x".repeat(500));
+        assert!(sanitize_external_error(&raw).chars().count() <= 160);
+    }
+
+    #[test]
+    fn network_error_has_no_invalid_input_label() {
+        let e = WalletError::Network("RPC Ethereum tidak merespons (HTTP 525).".into());
+        assert!(!e.to_string().contains("Input tidak valid"));
     }
 }

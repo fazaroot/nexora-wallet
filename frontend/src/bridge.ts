@@ -78,6 +78,8 @@ export interface Portfolio {
   updated_at: string;
   prices_updated_at: string | null;
   stale: boolean;
+  partial?: boolean;
+  failed_count?: number;
 }
 
 export interface SendPreview {

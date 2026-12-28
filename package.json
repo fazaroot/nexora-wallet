@@ -1,6 +1,6 @@
 {
   "name": "nexora-wallet",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "NEXORA Wallet Personal Edition — non-custodial multi-chain wallet Android",

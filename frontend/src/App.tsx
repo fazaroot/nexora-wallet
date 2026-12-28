@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+// Logo kripto terbundel lokal (offline), paket cryptocurrency-icons
+// lisensi CC0-1.0 — lihat README. Tidak ada fetch logo saat runtime.
+import btcLogo from 'cryptocurrency-icons/svg/color/btc.svg';
+import ltcLogo from 'cryptocurrency-icons/svg/color/ltc.svg';
+import ethLogo from 'cryptocurrency-icons/svg/color/eth.svg';
+import bnbLogo from 'cryptocurrency-icons/svg/color/bnb.svg';
+import polLogo from 'cryptocurrency-icons/svg/color/matic.svg';
+import solLogo from 'cryptocurrency-icons/svg/color/sol.svg';
+import trxLogo from 'cryptocurrency-icons/svg/color/trx.svg';
+import usdtLogo from 'cryptocurrency-icons/svg/color/usdt.svg';
 import {
   bridge,
   isNative,
@@ -27,7 +37,7 @@ type Phase = 'loading' | 'browser' | 'error' | 'onboarding' | 'unlock' | 'main';
 type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'import';
 type Page = 'dashboard' | 'assets' | 'send' | 'swap' | 'ai' | 'settings' | 'history';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 
 const NETWORK_LABEL: Record<string, string> = {
   bitcoin: 'Bitcoin',
@@ -80,8 +90,17 @@ export interface SendPrefill {
   nonce: number;
 }
 
+function sanitizeErrorText(raw: string): string {
+  // Pertahanan terakhir di UI: body HTML/JSON mentah dari RPC tidak
+  // boleh tampil; buang tag, ratakan spasi, potong 160 karakter.
+  const noTags = raw.replace(/<[^>]*>/g, ' ');
+  const collapsed = noTags.replace(/\s+/g, ' ').trim();
+  const relabeled = collapsed.replace(/^Input tidak valid:\s*(POST|GET) gagal:/, 'Koneksi jaringan gagal:');
+  return relabeled.length > 160 ? `${relabeled.slice(0, 157).trimEnd()}…` : relabeled;
+}
+
 function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+  return sanitizeErrorText(e instanceof Error ? e.message : String(e));
 }
 
 function fmtUsd(v: number | null | undefined): string {
@@ -91,8 +110,10 @@ function fmtUsd(v: number | null | undefined): string {
 
 function fmtDate(raw: string | null | undefined): string {
   if (!raw) return '—';
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return raw;
+  // Data lama v1.0.0 memakai format "epoch:<detik>"; tetap diformat.
+  const epochMatch = /^epoch:(\d+)$/.exec(raw.trim());
+  const d = epochMatch ? new Date(Number(epochMatch[1]) * 1000) : new Date(raw);
+  if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleString('id-ID', {
     day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
   });
@@ -171,6 +192,33 @@ const ICONS = {
   external: 'M14 4h6v6M20 4L10 14M20 14v6H4V4h6',
   fingerprint: 'M12 11a3 3 0 013 3c0 2-.5 4-1 5M9 14c0 3-.5 5-1.5 6.5M5.5 10a7 7 0 0113 0c0 3-.3 5.5-1 8M12 8a6 6 0 00-6 6c0 2.5-.5 4.5-1.5 6',
 };
+
+const ASSET_LOGOS: Record<string, string> = {
+  BTC: btcLogo, LTC: ltcLogo, ETH: ethLogo, BNB: bnbLogo,
+  POL: polLogo, MATIC: polLogo, SOL: solLogo, TRX: trxLogo, USDT: usdtLogo,
+};
+
+const NETWORK_BADGE: Record<string, string> = {
+  ethereum: 'ERC-20', bnb: 'BEP-20', polygon: 'Polygon',
+  sepolia: 'Sepolia', 'bsc-testnet': 'BSC Testnet',
+};
+
+function AssetLogo({ asset }: { asset: PortfolioAsset }) {
+  const logo = ASSET_LOGOS[asset.symbol.toUpperCase()];
+  const badge = asset.kind === 'token' ? NETWORK_BADGE[asset.network_id] : undefined;
+  return (
+    <span className="asset-logo-wrap" aria-hidden="true">
+      {logo ? (
+        <img className="asset-logo" src={logo} alt="" width={44} height={44} />
+      ) : (
+        <span className="asset-logo asset-logo-fallback">
+          {asset.symbol.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?'}
+        </span>
+      )}
+      {badge ? <span className="asset-net-badge">{badge}</span> : null}
+    </span>
+  );
+}
 
 function Logo() {
   return (
@@ -922,18 +970,23 @@ function AssetRow({
   onTap: (asset: PortfolioAsset) => void;
 }) {
   return (
-    <button type="button" className="row-item asset-row" onClick={() => onTap(asset)}>
-      <span className="row-main">
-        <span className="row-title">
-          {asset.symbol} <span className="muted">· {asset.name}</span>
+    <button type="button" className="asset-card" onClick={() => onTap(asset)}
+      aria-label={`${asset.symbol} ${asset.name}, ketuk untuk QR terima dan kirim`}>
+      <AssetLogo asset={asset} />
+      <span className="asset-card-main">
+        <span className="asset-card-name">
+          {asset.name}
+          <span className="asset-card-symbol">{asset.symbol}</span>
         </span>
         <span className="muted small-text block-text">
           {asset.network_name || networkLabel(asset.network_id)}
           {asset.kind === 'token' ? ' · Token' : ' · Native'}
         </span>
-        {asset.error ? <span className="error small-text block-text">{asset.error}</span> : null}
+        {asset.error ? (
+          <span className="error small-text block-text">{sanitizeErrorText(asset.error)}</span>
+        ) : null}
       </span>
-      <span className="row-side">
+      <span className="asset-card-side">
         <span className={asset.balance_display ? 'balance real' : 'balance'}>
           {asset.balance_display ?? '—'}
         </span>
@@ -986,7 +1039,7 @@ function AssetDetailModal({
             {asset.balance_display ?? '—'} {asset.symbol}
           </div>
           <div className="muted">{fmtUsd(asset.usd_value)}</div>
-          {asset.error ? <p className="error">{asset.error}</p> : null}
+          {asset.error ? <p className="error">{sanitizeErrorText(asset.error)}</p> : null}
         </div>
 
         <h3 className="subhead">Terima {asset.symbol}</h3>
@@ -1090,14 +1143,16 @@ function Dashboard({
     <>
       <div className="card">
         <h2>Total Portofolio</h2>
-        <div className="total-usd">{portfolio ? fmtUsd(portfolio.total_usd) : '—'}</div>
+        <div className="total-usd">{portfolio ? `${fmtUsd(portfolio.total_usd)}${portfolio.partial ? '*' : ''}` : '—'}</div>
         <div className="status-line">
-          <span className={portfolio && !portfolio.stale ? 'dot ok' : 'dot off'} />
+          <span className={portfolio && !portfolio.stale && !portfolio.partial ? 'dot ok' : 'dot off'} />
           <span>
             {portfolio
-              ? portfolio.stale
-                ? 'Data mungkin kedaluwarsa (stale)'
-                : 'Data terbaru dari jaringan'
+              ? portfolio.partial
+                ? `Sebagian aset belum terbaca (${portfolio.failed_count ?? ''} gagal), total belum lengkap`
+                : portfolio.stale
+                  ? 'Data mungkin kedaluwarsa'
+                  : 'Data terbaru dari jaringan'
               : portfolioBusy
                 ? 'Memuat saldo dari jaringan…'
                 : 'Saldo belum termuat'}
@@ -1127,9 +1182,11 @@ function Dashboard({
       <div className="card">
         <h2>Aset</h2>
         {portfolio && portfolio.assets.length > 0 ? (
-          portfolio.assets.map((a) => (
-            <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
-          ))
+          <div className="asset-list">
+            {portfolio.assets.map((a) => (
+              <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
+            ))}
+          </div>
         ) : (
           <p className="muted">
             {portfolioBusy
@@ -1224,9 +1281,11 @@ function Assets({
         <h2>Aset &amp; Saldo</h2>
         {portfolioError ? <p className="error">{portfolioError}</p> : null}
         {portfolio && portfolio.assets.length > 0 ? (
-          portfolio.assets.map((a) => (
-            <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
-          ))
+          <div className="asset-list">
+            {portfolio.assets.map((a) => (
+              <AssetRow key={String(a.id)} asset={a} onTap={onTapAsset} />
+            ))}
+          </div>
         ) : (
           <>
             <p className="muted">

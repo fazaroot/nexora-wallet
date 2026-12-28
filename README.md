@@ -36,6 +36,21 @@ Cloudflare Workers untuk Muse AI.
   tools read-only + draft transaksi. AI tidak bisa signing, mengirim,
   atau mengakses private key/mnemonic.
 
+## v1.0.1 (perbaikan tes POCO M6 2026-12-29)
+
+- RPC default Ethereum/Polygon/Sepolia diganti endpoint publik yang
+  hidup (PublicNode) + fallback otomatis (dRPC dll) untuk balance,
+  token, quote, gas, receipt, dan broadcast. Setting lama yang persis
+  default mati v1.0.0 dimigrasikan otomatis saat install-over.
+- Error jaringan disanitasi: tidak ada lagi body HTML/JSON mentah atau
+  label "Input tidak valid" untuk kegagalan RPC.
+- Timestamp tampil sebagai tanggal/jam lokal; portofolio sebagian
+  gagal ditandai tidak lengkap, bukan stale.
+- Kartu aset Beranda/Aset berjarak lega dengan logo kripto asli
+  terbundel lokal (offline). Logo dari paket
+  [cryptocurrency-icons](https://github.com/atomiclabs/cryptocurrency-icons)
+  lisensi CC0-1.0; custom token tanpa logo memakai monogram.
+
 ## Arsitektur
 
 ```text

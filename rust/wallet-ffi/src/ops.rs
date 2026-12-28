@@ -134,8 +134,8 @@ fn usd_value(
 
 // ------------------------------------------------------------ EVM helpers
 
-pub fn evm_call(rpc: &str, to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
-    let result = net::json_rpc(
+pub fn evm_call(rpc: &[String], to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
+    let result = net::json_rpc_urls(
         rpc,
         "eth_call",
         json!([{ "to": to, "data": format!("0x{}", hex::encode(data)) }, "latest"]),
@@ -147,27 +147,27 @@ pub fn evm_call(rpc: &str, to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
         .map_err(|_| WalletError::InvalidInput("eth_call result bukan hex".into()))
 }
 
-fn evm_native_balance(rpc: &str, address: &str) -> WalletResult<U256> {
-    let result = net::json_rpc(rpc, "eth_getBalance", json!([address, "latest"]))?;
+fn evm_native_balance(rpc: &[String], address: &str) -> WalletResult<U256> {
+    let result = net::json_rpc_urls(rpc, "eth_getBalance", json!([address, "latest"]))?;
     net::parse_hex_u256(&result)
 }
 
-fn evm_token_balance(rpc: &str, contract: &str, owner: &str) -> WalletResult<U256> {
+fn evm_token_balance(rpc: &[String], contract: &str, owner: &str) -> WalletResult<U256> {
     let owner_bytes = abi::parse_address(owner)?;
     let data = abi::balance_of_data(&owner_bytes);
     let output = evm_call(rpc, contract, &data)?;
     abi::decode_u256(&output)
 }
 
-fn evm_fee_kind(app: &App, network_id: &str, rpc: &str) -> WalletResult<FeeKind> {
-    let gas_price_result = net::json_rpc(rpc, "eth_gasPrice", json!([]))?;
+fn evm_fee_kind(app: &App, network_id: &str, rpc: &[String]) -> WalletResult<FeeKind> {
+    let gas_price_result = net::json_rpc_urls(rpc, "eth_gasPrice", json!([]))?;
     let gas_price = net::parse_hex_u256(&gas_price_result)?;
     match network_id {
         // BSC (dan testnet-nya) memakai legacy gasPrice.
         "bnb" | "bsc-testnet" => Ok(FeeKind::Legacy { gas_price }),
         _ => {
             // EIP-1559: priority fee dari RPC bila tersedia.
-            let priority = net::json_rpc(rpc, "eth_maxPriorityFeePerGas", json!([]))
+            let priority = net::json_rpc_urls(rpc, "eth_maxPriorityFeePerGas", json!([]))
                 .and_then(|v| net::parse_hex_u256(&v))
                 .unwrap_or_else(|_| {
                     if network_id == "polygon" {
@@ -189,13 +189,13 @@ fn evm_fee_kind(app: &App, network_id: &str, rpc: &str) -> WalletResult<FeeKind>
 }
 
 fn evm_estimate_gas(
-    rpc: &str,
+    rpc: &[String],
     from: &str,
     to: &str,
     value: U256,
     data: &[u8],
 ) -> WalletResult<u64> {
-    let result = net::json_rpc(
+    let result = net::json_rpc_urls(
         rpc,
         "eth_estimateGas",
         json!([{
@@ -210,8 +210,8 @@ fn evm_estimate_gas(
     Ok(estimate + estimate / 5)
 }
 
-fn evm_nonce(rpc: &str, address: &str) -> WalletResult<u64> {
-    let result = net::json_rpc(
+fn evm_nonce(rpc: &[String], address: &str) -> WalletResult<u64> {
+    let result = net::json_rpc_urls(
         rpc,
         "eth_getTransactionCount",
         json!([address, "pending"]),
@@ -223,7 +223,7 @@ fn evm_nonce(rpc: &str, address: &str) -> WalletResult<u64> {
 fn evm_send_signed(
     app: &App,
     network_id: &str,
-    rpc: &str,
+    rpc: &[String],
     seed: &[u8; 64],
     to: &str,
     value: U256,
@@ -249,7 +249,7 @@ fn evm_send_signed(
     let max_fee = tx.max_fee_wei();
     let key = wallet_crypto::derive_secp256k1(seed, wallet_evm::DERIVATION_PATH)?;
     let raw = tx.sign(&key)?;
-    let result = net::json_rpc(
+    let result = net::json_rpc_urls(
         rpc,
         "eth_sendRawTransaction",
         json!([format!("0x{}", hex::encode(raw))]),
@@ -261,8 +261,8 @@ fn evm_send_signed(
     Ok((tx_hash, max_fee))
 }
 
-fn evm_receipt_status(rpc: &str, tx_hash: &str) -> WalletResult<Option<String>> {
-    let result = net::json_rpc(rpc, "eth_getTransactionReceipt", json!([tx_hash]))?;
+fn evm_receipt_status(rpc: &[String], tx_hash: &str) -> WalletResult<Option<String>> {
+    let result = net::json_rpc_urls(rpc, "eth_getTransactionReceipt", json!([tx_hash]))?;
     if result.is_null() {
         return Ok(None);
     }
@@ -270,7 +270,7 @@ fn evm_receipt_status(rpc: &str, tx_hash: &str) -> WalletResult<Option<String>> 
     Ok(Some(if status == "0x1" { "confirmed" } else { "failed" }.to_string()))
 }
 
-fn wait_evm_receipt(rpc: &str, tx_hash: &str, timeout_secs: u64) -> WalletResult<String> {
+fn wait_evm_receipt(rpc: &[String], tx_hash: &str, timeout_secs: u64) -> WalletResult<String> {
     let start = std::time::Instant::now();
     loop {
         if let Some(status) = evm_receipt_status(rpc, tx_hash)? {
@@ -370,7 +370,7 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
         let network = wallet_networks::network_by_id(token.network_id).unwrap();
         let address = app.address_for_network(&seed, token.network_id)?;
         let (raw, error) = match app
-            .rpc_url(token.network_id)
+            .rpc_urls(token.network_id)
             .and_then(|rpc| evm_token_balance(&rpc, token.contract_address, &address))
         {
             Ok(balance) => (Some(balance.to_string()), None),
@@ -401,7 +401,7 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
         let decimals = token.decimals.unwrap_or(18);
         let symbol = token.symbol.clone().unwrap_or_else(|| "TOKEN".to_string());
         let (raw, error) = match app
-            .rpc_url(&token.network)
+            .rpc_urls(&token.network)
             .and_then(|rpc| evm_token_balance(&rpc, &token.contract_address, &address))
         {
             Ok(balance) => (Some(balance.to_string()), None),
@@ -429,21 +429,25 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
     } else {
         None
     };
-    let any_error = assets.iter().any(|a| a.value["error"].is_string());
+    let failed_count = assets.iter().filter(|a| a.value["error"].is_string()).count();
     Ok(json!({
         "assets": assets.into_iter().map(|a| a.value).collect::<Vec<_>>(),
         "total_usd": total_usd,
         "updated_at": net::now_iso(),
         "prices_updated_at": if prices.is_empty() { Value::Null } else { json!(net::now_iso()) },
-        "stale": any_error,
+        // Baru saja dibaca dari jaringan: bukan stale. Sebagian aset
+        // gagal = partial, total ditandai tidak lengkap di UI.
+        "stale": false,
+        "partial": failed_count > 0,
+        "failed_count": failed_count,
     }))
 }
 
 fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletResult<String> {
     match network_id {
         "bitcoin" | "litecoin" => {
-            let base = app.rpc_url(network_id)?;
-            let info = net::get_json(&format!("{base}/address/{address}"))?;
+            let base = app.rpc_urls(network_id)?;
+            let info = net::get_json_path_urls(&base, &format!("/address/{address}"))?;
             let chain = info.get("chain_stats").cloned().unwrap_or(json!({}));
             let mempool = info.get("mempool_stats").cloned().unwrap_or(json!({}));
             let funded = chain.get("funded_txo_sum").and_then(|v| v.as_i64()).unwrap_or(0)
@@ -453,8 +457,8 @@ fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletRes
             Ok((funded - spent).max(0).to_string())
         }
         "solana" => {
-            let rpc = app.rpc_url(network_id)?;
-            let result = net::json_rpc(&rpc, "getBalance", json!([address]))?;
+            let rpc = app.rpc_urls(network_id)?;
+            let result = net::json_rpc_urls(&rpc, "getBalance", json!([address]))?;
             let lamports = result
                 .get("value")
                 .and_then(|v| v.as_u64())
@@ -463,9 +467,11 @@ fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletRes
         }
         "tron" => {
             // TronGrid publik tanpa API key (rate limit berlaku).
-            let info = net::get_json(&format!(
-                "https://api.trongrid.io/v1/accounts/{address}"
-            ))?;
+            let bases = app.rpc_urls(network_id)?;
+            let info = net::get_json_path_urls(
+                &bases,
+                &format!("/v1/accounts/{address}"),
+            )?;
             let balance = info
                 .get("data")
                 .and_then(|d| d.as_array())
@@ -476,7 +482,7 @@ fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletRes
             Ok(balance.to_string())
         }
         _ if wallet_networks::is_evm_network(network_id) => {
-            let rpc = app.rpc_url(network_id)?;
+            let rpc = app.rpc_urls(network_id)?;
             Ok(evm_native_balance(&rpc, address)?.to_string())
         }
         _ => Err(WalletError::InvalidInput(format!(
@@ -536,7 +542,7 @@ fn send_asset_info(app: &App, params: &SendParams) -> WalletResult<(u8, String)>
             }
         }
         // Token belum terdaftar: ambil decimals on-chain.
-        let rpc = app.rpc_url(&params.network_id)?;
+        let rpc = app.rpc_urls(&params.network_id)?;
         let output = evm_call(&rpc, contract, &abi::simple_call_data("decimals()"))?;
         let decimals = abi::decode_u256(&output)?;
         let decimals: u8 = decimals
@@ -569,8 +575,8 @@ fn validate_recipient(network_id: &str, to: &str) -> WalletResult<String> {
 }
 
 fn fetch_utxos(app: &App, network_id: &str, address: &str) -> WalletResult<Vec<wallet_bitcoin::tx::Utxo>> {
-    let base = app.rpc_url(network_id)?;
-    let list = net::get_json(&format!("{base}/address/{address}/utxo"))?;
+    let base = app.rpc_urls(network_id)?;
+    let list = net::get_json_path_urls(&base, &format!("/address/{address}/utxo"))?;
     let array = list
         .as_array()
         .ok_or_else(|| WalletError::InvalidInput("respons UTXO bukan array".into()))?;
@@ -591,8 +597,8 @@ fn fetch_utxos(app: &App, network_id: &str, address: &str) -> WalletResult<Vec<w
 }
 
 fn fetch_fee_rate_milli(app: &App, network_id: &str) -> WalletResult<u64> {
-    let base = app.rpc_url(network_id)?;
-    let fees = net::get_json(&format!("{base}/v1/fees/recommended"))?;
+    let base = app.rpc_urls(network_id)?;
+    let fees = net::get_json_path_urls(&base, "/v1/fees/recommended")?;
     // halfHourFee sat/vB (boleh pecahan di sebagian API).
     let rate = fees
         .get("halfHourFee")
@@ -675,7 +681,7 @@ pub fn send_preview(app: &App, payload: &Value) -> WalletResult<Value> {
         }
         _ => {
             // EVM native / token.
-            let rpc = app.rpc_url(&params.network_id)?;
+            let rpc = app.rpc_urls(&params.network_id)?;
             let amount_u256 = U256::from_str_radix(&amount_raw, 10)
                 .map_err(|_| WalletError::InvalidInput("jumlah tidak valid".into()))?;
             let (tx_to, value, data) = if let Some(contract) = &params.contract_address {
@@ -795,13 +801,13 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
                 fee_rate,
                 &key,
             )?;
-            let base = app.rpc_url(&params.network_id)?;
-            let broadcast = net::post_text(&format!("{base}/tx"), &built.raw_hex)?;
+            let base = app.rpc_urls(&params.network_id)?;
+            let broadcast = net::post_text_path_urls(&base, "/tx", &built.raw_hex)?;
             let txid = broadcast.trim().to_string();
             if txid.len() != 64 {
-                return Err(WalletError::InvalidInput(format!(
-                    "broadcast ditolak API: {}",
-                    txid.chars().take(200).collect::<String>()
+                return Err(WalletError::Network(format!(
+                    "Broadcast ditolak API: {}",
+                    wallet_core::sanitize_external_error(&txid)
                 )));
             }
             (txid, format!("{} {}", format_units(&built.fee.to_string(), 8), symbol))
@@ -810,16 +816,16 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             let lamports: u64 = amount_raw
                 .parse()
                 .map_err(|_| WalletError::InvalidInput("jumlah terlalu besar".into()))?;
-            let rpc = app.rpc_url("solana")?;
+            let rpc = app.rpc_urls("solana")?;
             let blockhash_result =
-                net::json_rpc(&rpc, "getLatestBlockhash", json!([{"commitment": "finalized"}]))?;
+                net::json_rpc_urls(&rpc, "getLatestBlockhash", json!([{"commitment": "finalized"}]))?;
             let blockhash = blockhash_result
                 .get("value")
                 .and_then(|v| v.get("blockhash"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| WalletError::InvalidInput("RPC tanpa blockhash".into()))?;
             let tx = wallet_solana::build_transfer_tx(&seed, &to, lamports, blockhash)?;
-            let result = net::json_rpc(
+            let result = net::json_rpc_urls(
                 &rpc,
                 "sendTransaction",
                 json!([net::base64_encode(&tx), {"encoding": "base64"}]),
@@ -835,8 +841,10 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
                 .parse()
                 .map_err(|_| WalletError::InvalidInput("jumlah terlalu besar".into()))?;
             // TronGrid membuat transaksi unsigned; signing lokal di sini.
-            let created = net::post_json(
-                "https://api.trongrid.io/wallet/createtransaction",
+            let tron_bases = app.rpc_urls("tron")?;
+            let created = net::post_json_path_urls(
+                &tron_bases,
+                "/wallet/createtransaction",
                 &json!({
                     "owner_address": from,
                     "to_address": to,
@@ -845,8 +853,9 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
                 }),
             )?;
             if let Some(error) = created.get("Error").and_then(|v| v.as_str()) {
-                return Err(WalletError::InvalidInput(format!(
-                    "TronGrid menolak membuat transaksi: {error}"
+                return Err(WalletError::Network(format!(
+                    "TronGrid menolak membuat transaksi: {}",
+                    wallet_core::sanitize_external_error(error)
                 )));
             }
             let tx_id = created
@@ -856,8 +865,9 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             let signature = wallet_tron::sign_tx_id(&seed, tx_id)?;
             let mut signed = created.clone();
             signed["signature"] = json!([signature]);
-            let broadcast = net::post_json(
-                "https://api.trongrid.io/wallet/broadcasttransaction",
+            let broadcast = net::post_json_path_urls(
+                &tron_bases,
+                "/wallet/broadcasttransaction",
                 &signed,
             )?;
             let success = broadcast
@@ -869,14 +879,15 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("broadcast ditolak");
-                return Err(WalletError::InvalidInput(format!(
-                    "broadcast TRON ditolak: {message}"
+                return Err(WalletError::Network(format!(
+                    "Broadcast TRON ditolak: {}",
+                    wallet_core::sanitize_external_error(message)
                 )));
             }
             (tx_id.to_string(), "bandwidth/energy".to_string())
         }
         _ => {
-            let rpc = app.rpc_url(&params.network_id)?;
+            let rpc = app.rpc_urls(&params.network_id)?;
             let amount_u256 = U256::from_str_radix(&amount_raw, 10)
                 .map_err(|_| WalletError::InvalidInput("jumlah tidak valid".into()))?;
             let (tx_to, value, data) = if let Some(contract) = &params.contract_address {
@@ -951,7 +962,7 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
     if let Ok(local) = app.storage.list_transactions(100) {
         for tx in local.iter().filter(|t| t.status == "pending") {
             if wallet_networks::is_evm_network(&tx.network) {
-                if let Ok(rpc) = app.rpc_url(&tx.network) {
+                if let Ok(rpc) = app.rpc_urls(&tx.network) {
                     if let Ok(Some(status)) = evm_receipt_status(&rpc, &tx.tx_hash) {
                         let _ = app.storage.update_transaction_status(
                             &tx.network,
@@ -967,9 +978,9 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
     for network_id in ["bitcoin", "litecoin"] {
         if let (Ok(address), Ok(base)) = (
             app.address_for_network(seed, network_id),
-            app.rpc_url(network_id),
+            app.rpc_urls(network_id),
         ) {
-            if let Ok(list) = net::get_json(&format!("{base}/address/{address}/txs")) {
+            if let Ok(list) = net::get_json_path_urls(&base, &format!("/address/{address}/txs")) {
                 if let Some(array) = list.as_array() {
                     for item in array.iter().take(25) {
                         let txid = item.get("txid").and_then(|v| v.as_str()).unwrap_or("");
@@ -1004,9 +1015,9 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
     // 3) Solana signatures.
     if let (Ok(address), Ok(rpc)) = (
         app.address_for_network(seed, "solana"),
-        app.rpc_url("solana"),
+        app.rpc_urls("solana"),
     ) {
-        if let Ok(result) = net::json_rpc(
+        if let Ok(result) = net::json_rpc_urls(
             &rpc,
             "getSignaturesForAddress",
             json!([address, {"limit": 25}]),
@@ -1036,10 +1047,14 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
         }
     }
     // 4) TRON dari TronGrid.
-    if let Ok(address) = app.address_for_network(seed, "tron") {
-        if let Ok(info) = net::get_json(&format!(
-            "https://api.trongrid.io/v1/accounts/{address}/transactions?limit=25"
-        )) {
+    if let (Ok(address), Ok(bases)) = (
+        app.address_for_network(seed, "tron"),
+        app.rpc_urls("tron"),
+    ) {
+        if let Ok(info) = net::get_json_path_urls(
+            &bases,
+            &format!("/v1/accounts/{address}/transactions?limit=25"),
+        ) {
             if let Some(array) = info.get("data").and_then(|d| d.as_array()) {
                 for item in array {
                     let txid = item.get("txID").and_then(|v| v.as_str()).unwrap_or("");
@@ -1073,7 +1088,7 @@ struct TokenMetadata {
     total_supply: U256,
 }
 
-fn fetch_token_metadata(rpc: &str, contract: &str) -> WalletResult<TokenMetadata> {
+fn fetch_token_metadata(rpc: &[String], contract: &str) -> WalletResult<TokenMetadata> {
     let name = evm_call(rpc, contract, &abi::simple_call_data("name()"))
         .and_then(|out| abi::decode_string(&out))
         .unwrap_or_else(|_| "Token tidak dikenal".to_string());
@@ -1106,7 +1121,7 @@ pub fn add_custom_token(app: &App, payload: &Value) -> WalletResult<Value> {
     let contract_input = require_str(payload, "contract_address")?;
     let checksummed = wallet_token_manager::validate_custom_token(network, contract_input)?;
     // Lookup metadata on-chain nyata; gagal = tidak disimpan.
-    let rpc = app.rpc_url(network)?;
+    let rpc = app.rpc_urls(network)?;
     let metadata = fetch_token_metadata(&rpc, &checksummed)?;
     let token = app.storage.add_custom_token(network, &checksummed)?;
     app.storage.update_custom_token_metadata(
@@ -1142,11 +1157,11 @@ pub fn inspect_token(app: &App, payload: &Value) -> WalletResult<Value> {
         .ok_or_else(|| WalletError::InvalidInput("network_id wajib ada".into()))?;
     let contract_input = require_str(payload, "contract_address")?;
     let contract = wallet_token_manager::validate_custom_token(network, contract_input)?;
-    let rpc = app.rpc_url(network)?;
+    let rpc = app.rpc_urls(network)?;
     let metadata = fetch_token_metadata(&rpc, &contract)?;
 
     // Bytecode untuk analisis selector statis.
-    let code_result = net::json_rpc(&rpc, "eth_getCode", json!([contract, "latest"]))?;
+    let code_result = net::json_rpc_urls(&rpc, "eth_getCode", json!([contract, "latest"]))?;
     let code_hex = code_result.as_str().unwrap_or("0x");
     let bytecode = hex::decode(code_hex.strip_prefix("0x").unwrap_or(code_hex))
         .unwrap_or_default();
@@ -1347,7 +1362,7 @@ fn resolve_swap_token(
             ));
         }
     }
-    let rpc = app.rpc_url(network_id)?;
+    let rpc = app.rpc_urls(network_id)?;
     let metadata = fetch_token_metadata(&rpc, &contract)?;
     Ok((contract, metadata.decimals, metadata.symbol, false))
 }
@@ -1400,7 +1415,7 @@ fn swap_quote_internal(app: &App, params: &SwapParams) -> WalletResult<SwapQuote
         slippage_bps: params.slippage_bps,
     })?;
 
-    let rpc = app.rpc_url(&params.network_id)?;
+    let rpc = app.rpc_urls(&params.network_id)?;
     // Saldo cukup?
     if is_native_in {
         let balance = evm_native_balance(&rpc, &from)?;
@@ -1586,7 +1601,7 @@ pub fn swap_execute(app: &App, payload: &Value) -> WalletResult<Value> {
     let seed = app.seed_from_password(password)?;
     let quote = swap_quote_internal(app, &params)?;
     let dex = wallet_networks::dex_for_network(&params.network_id).unwrap();
-    let rpc = app.rpc_url(&params.network_id)?;
+    let rpc = app.rpc_urls(&params.network_id)?;
     let from = wallet_evm::address_from_seed(&seed)?;
     let from_bytes = abi::parse_address(&from)?;
     let path_bytes: Vec<[u8; 20]> = quote
@@ -1648,7 +1663,7 @@ pub fn swap_execute(app: &App, payload: &Value) -> WalletResult<Value> {
     );
 
     // Simulasi eth_call untuk menangkap revert sebelum broadcast.
-    let simulation = net::json_rpc(
+    let simulation = net::json_rpc_urls(
         &rpc,
         "eth_call",
         json!([{
@@ -1703,8 +1718,8 @@ pub fn swap_execute(app: &App, payload: &Value) -> WalletResult<Value> {
 pub fn network_fee_summary(app: &App, network_id: &str) -> WalletResult<Value> {
     match network_id {
         "bitcoin" | "litecoin" => {
-            let base = app.rpc_url(network_id)?;
-            let fees = net::get_json(&format!("{base}/v1/fees/recommended"))?;
+            let base = app.rpc_urls(network_id)?;
+            let fees = net::get_json_path_urls(&base, "/v1/fees/recommended")?;
             Ok(json!({ "network_id": network_id, "fees_sat_vb": fees }))
         }
         "solana" => Ok(json!({
@@ -1717,9 +1732,9 @@ pub fn network_fee_summary(app: &App, network_id: &str) -> WalletResult<Value> {
             "note": "TRON memakai bandwidth/energy; kekurangan dibakar dari TRX",
         })),
         _ if wallet_networks::is_evm_network(network_id) => {
-            let rpc = app.rpc_url(network_id)?;
+            let rpc = app.rpc_urls(network_id)?;
             let gas_price = net::parse_hex_u256(
-                &net::json_rpc(&rpc, "eth_gasPrice", json!([]))?,
+                &net::json_rpc_urls(&rpc, "eth_gasPrice", json!([]))?,
             )?;
             Ok(json!({
                 "network_id": network_id,

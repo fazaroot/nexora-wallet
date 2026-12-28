@@ -65,3 +65,23 @@
 Ini proyek pribadi. Bila menemukan celah, jangan eksploitasi aset
 orang lain; catat langkah reproduksi tanpa menyertakan mnemonic,
 private key, password, atau token asli.
+
+## v1.1.0
+
+- Setiap wallet punya vault terenkripsi sendiri; mengganti wallet
+  aktif meminta password wallet tujuan, menghapus wallet meminta
+  password wallet itu. Auto-lock mengunci sesi.
+- WalletConnect tidak pernah auto-sign: proposal sesi dan setiap
+  request (personal_sign, typed data, transaksi) wajib pratinjau +
+  konfirmasi password. dApp yang terhubung bisa meminta tanda
+  tangan berbahaya — baca isi pratinjau, tolak bila ragu.
+- File backup terenkripsi password backup; siapa pun yang punya
+  file + password backup bisa memulihkan wallet. Simpan terpisah.
+- Approval manager hanya mencakup approval tercatat aplikasi dan
+  router DEX dikenal, bukan semua approval on-chain. Cabut approval
+  yang tidak dikenal/dipakai.
+- Foreground service menjaga proses dan relay MCP tetap hidup;
+  relay tetap hanya meneruskan tools read-only + draft. HyperOS
+  bisa tetap membunuh proses; itu batas platform, bukan jaminan.
+- Scan QR tidak menyimpan gambar kamera; URI pembayaran tetap
+  divalidasi jaringan dan alamatnya sebelum kirim.

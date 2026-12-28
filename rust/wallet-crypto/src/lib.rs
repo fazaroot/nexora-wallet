@@ -205,6 +205,21 @@ pub fn encrypt_vault_with_params(
     password: &str,
     params: KdfParams,
 ) -> WalletResult<Vec<u8>> {
+    encrypt_blob_with_params(mnemonic.as_bytes(), password, params)
+}
+
+/// Enkripsi payload byte apa pun (mis. file backup .nexorabackup)
+/// dengan Argon2id + AES-256-GCM parameter produksi, format blob
+/// yang sama dengan vault.
+pub fn encrypt_blob(plaintext: &[u8], password: &str) -> WalletResult<Vec<u8>> {
+    encrypt_blob_with_params(plaintext, password, KdfParams::PRODUCTION)
+}
+
+pub fn encrypt_blob_with_params(
+    plaintext: &[u8],
+    password: &str,
+    params: KdfParams,
+) -> WalletResult<Vec<u8>> {
     wallet_core::validate_password(password)?;
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
@@ -213,8 +228,8 @@ pub fn encrypt_vault_with_params(
     let key = derive_vault_key(password, &salt, params)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key));
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), mnemonic.as_bytes())
-        .map_err(|_| WalletError::Crypto("enkripsi vault gagal".into()))?;
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| WalletError::Crypto("enkripsi gagal".into()))?;
     let blob = VaultBlob {
         version: 1,
         kdf: "argon2id".into(),
@@ -223,33 +238,59 @@ pub fn encrypt_vault_with_params(
         nonce_hex: hex::encode(nonce_bytes),
         ciphertext_hex: hex::encode(ciphertext),
     };
-    serde_json::to_vec(&blob).map_err(|e| WalletError::Crypto(format!("serialisasi vault: {e}")))
+    serde_json::to_vec(&blob).map_err(|e| WalletError::Crypto(format!("serialisasi blob: {e}")))
 }
 
-/// Dekripsi vault blob. Password salah -> `WrongPassword`
-/// (tag AES-GCM gagal), tanpa membocorkan isi apa pun.
-pub fn decrypt_vault(blob_bytes: &[u8], password: &str) -> WalletResult<Zeroizing<String>> {
+/// Periksa format blob vault/backup tanpa mendekripsi (untuk validasi
+/// payload backup sebelum mutasi apa pun).
+pub fn validate_blob_format(blob_bytes: &[u8]) -> WalletResult<()> {
     let blob: VaultBlob = serde_json::from_slice(blob_bytes)
-        .map_err(|_| WalletError::Crypto("format vault rusak atau tidak dikenal".into()))?;
+        .map_err(|_| WalletError::Crypto("format blob rusak atau tidak dikenal".into()))?;
     if blob.version != 1 || blob.kdf != "argon2id" {
-        return Err(WalletError::Crypto("versi vault tidak didukung".into()));
+        return Err(WalletError::Crypto("versi blob tidak didukung".into()));
     }
     let salt = hex::decode(&blob.salt_hex)
-        .map_err(|_| WalletError::Crypto("salt vault rusak".into()))?;
-    let nonce_bytes = hex::decode(&blob.nonce_hex)
-        .map_err(|_| WalletError::Crypto("nonce vault rusak".into()))?;
+        .map_err(|_| WalletError::Crypto("salt blob rusak".into()))?;
+    let nonce = hex::decode(&blob.nonce_hex)
+        .map_err(|_| WalletError::Crypto("nonce blob rusak".into()))?;
     let ciphertext = hex::decode(&blob.ciphertext_hex)
-        .map_err(|_| WalletError::Crypto("ciphertext vault rusak".into()))?;
-    if nonce_bytes.len() != 12 {
-        return Err(WalletError::Crypto("nonce vault rusak".into()));
+        .map_err(|_| WalletError::Crypto("ciphertext blob rusak".into()))?;
+    if salt.len() < 8 || nonce.len() != 12 || ciphertext.is_empty() {
+        return Err(WalletError::Crypto("isi blob tidak wajar".into()));
     }
+    // Parameter KDF dari file tidak tepercaya: batasi agar file jahat
+    // tidak bisa memaksa alokasi memori raksasa saat dekripsi.
+    if blob.params.m_kib > 1024 * 1024 || blob.params.t_cost > 100 || blob.params.p_cost > 16 {
+        return Err(WalletError::Crypto("parameter KDF blob tidak wajar".into()));
+    }
+    Ok(())
+}
+
+/// Dekripsi blob generik. Password salah -> `WrongPassword`.
+pub fn decrypt_blob(blob_bytes: &[u8], password: &str) -> WalletResult<Zeroizing<Vec<u8>>> {
+    validate_blob_format(blob_bytes)?;
+    let blob: VaultBlob = serde_json::from_slice(blob_bytes)
+        .map_err(|_| WalletError::Crypto("format blob rusak atau tidak dikenal".into()))?;
+    let salt = hex::decode(&blob.salt_hex)
+        .map_err(|_| WalletError::Crypto("salt blob rusak".into()))?;
+    let nonce_bytes = hex::decode(&blob.nonce_hex)
+        .map_err(|_| WalletError::Crypto("nonce blob rusak".into()))?;
+    let ciphertext = hex::decode(&blob.ciphertext_hex)
+        .map_err(|_| WalletError::Crypto("ciphertext blob rusak".into()))?;
     let key = derive_vault_key(password, &salt, blob.params)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key));
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
         .map_err(|_| WalletError::WrongPassword)?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Dekripsi vault blob. Password salah -> `WrongPassword`
+/// (tag AES-GCM gagal), tanpa membocorkan isi apa pun.
+pub fn decrypt_vault(blob_bytes: &[u8], password: &str) -> WalletResult<Zeroizing<String>> {
+    let plaintext = decrypt_blob(blob_bytes, password)?;
     let mnemonic = Zeroizing::new(
-        String::from_utf8(plaintext)
+        String::from_utf8(plaintext.to_vec())
             .map_err(|_| WalletError::Crypto("isi vault bukan teks valid".into()))?,
     );
     // Pastikan isi vault benar-benar mnemonic valid sebelum dipakai.
@@ -366,5 +407,34 @@ mod tests {
         let seed = mnemonic_to_seed(TEST_MNEMONIC).unwrap();
         assert!(derive_ed25519_seed(&seed, "m/44'/501'/0'/0'").is_ok());
         assert!(derive_ed25519_seed(&seed, "m/44'/501'/0'/0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    #[test]
+    fn generic_blob_roundtrip_and_wrong_password() {
+        let payload = br#"{"format":"nexora-wallet-backup","wallets":[]}"#;
+        let blob = encrypt_blob_with_params(payload, "password-backup-1", KdfParams::TEST).unwrap();
+        assert!(validate_blob_format(&blob).is_ok());
+        let opened = decrypt_blob(&blob, "password-backup-1").unwrap();
+        assert_eq!(&*opened, payload);
+        assert!(matches!(
+            decrypt_blob(&blob, "password-salah-1"),
+            Err(WalletError::WrongPassword)
+        ));
+        assert!(validate_blob_format(b"bukan json").is_err());
+    }
+
+    #[test]
+    fn absurd_kdf_params_rejected_before_decrypt() {
+        let blob = encrypt_blob_with_params(b"isi", "password-backup-1", KdfParams::TEST).unwrap();
+        let mut parsed: VaultBlob = serde_json::from_slice(&blob).unwrap();
+        parsed.params.m_kib = 64 * 1024 * 1024;
+        let tampered = serde_json::to_vec(&parsed).unwrap();
+        assert!(validate_blob_format(&tampered).is_err());
+        assert!(decrypt_blob(&tampered, "password-backup-1").is_err());
     }
 }

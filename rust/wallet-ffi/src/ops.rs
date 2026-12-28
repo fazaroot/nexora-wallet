@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 // ------------------------------------------------------------ util umum
 
-fn explorer_tx_url(network_id: &str, tx_hash: &str) -> Option<String> {
+pub(crate) fn explorer_tx_url(network_id: &str, tx_hash: &str) -> Option<String> {
     wallet_networks::network_by_id(network_id)
         .map(|n| format!("{}{}", n.explorer_tx_url, tx_hash))
 }
@@ -25,7 +25,7 @@ fn gwei_to_wei(gwei: u64) -> U256 {
     U256::from(gwei) * U256::from(1_000_000_000u64)
 }
 
-fn format_wei_as_native(wei: U256, decimals: u8) -> String {
+pub(crate) fn format_wei_as_native(wei: U256, decimals: u8) -> String {
     format_units(&wei.to_string(), decimals)
 }
 
@@ -39,7 +39,7 @@ fn poisoning_warnings(app: &App, seed: &[u8; 64], to: &str) -> Vec<String> {
     for token in wallet_networks::KNOWN_TOKENS {
         known.push(token.contract_address.to_string());
     }
-    if let Ok(tokens) = app.storage.list_custom_tokens() {
+    if let Ok(tokens) = app.session_custom_tokens() {
         for token in tokens {
             known.push(token.contract_address);
         }
@@ -62,7 +62,7 @@ fn poisoning_warnings(app: &App, seed: &[u8; 64], to: &str) -> Vec<String> {
     warnings
 }
 
-fn network_warnings(network_id: &str, contract_address: Option<&str>) -> Vec<String> {
+pub(crate) fn network_warnings(network_id: &str, contract_address: Option<&str>) -> Vec<String> {
     let mut warnings = Vec::new();
     if wallet_networks::is_testnet(network_id) {
         warnings.push("Ini jaringan TESTNET: aset tidak bernilai nyata.".to_string());
@@ -134,7 +134,7 @@ fn usd_value(
 
 // ------------------------------------------------------------ EVM helpers
 
-pub fn evm_call(rpc: &[String], to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
+pub(crate) fn evm_call(rpc: &[String], to: &str, data: &[u8]) -> WalletResult<Vec<u8>> {
     let result = net::json_rpc_urls(
         rpc,
         "eth_call",
@@ -152,14 +152,14 @@ fn evm_native_balance(rpc: &[String], address: &str) -> WalletResult<U256> {
     net::parse_hex_u256(&result)
 }
 
-fn evm_token_balance(rpc: &[String], contract: &str, owner: &str) -> WalletResult<U256> {
+pub(crate) fn evm_token_balance(rpc: &[String], contract: &str, owner: &str) -> WalletResult<U256> {
     let owner_bytes = abi::parse_address(owner)?;
     let data = abi::balance_of_data(&owner_bytes);
     let output = evm_call(rpc, contract, &data)?;
     abi::decode_u256(&output)
 }
 
-fn evm_fee_kind(app: &App, network_id: &str, rpc: &[String]) -> WalletResult<FeeKind> {
+pub(crate) fn evm_fee_kind(app: &App, network_id: &str, rpc: &[String]) -> WalletResult<FeeKind> {
     let gas_price_result = net::json_rpc_urls(rpc, "eth_gasPrice", json!([]))?;
     let gas_price = net::parse_hex_u256(&gas_price_result)?;
     match network_id {
@@ -188,7 +188,7 @@ fn evm_fee_kind(app: &App, network_id: &str, rpc: &[String]) -> WalletResult<Fee
     }
 }
 
-fn evm_estimate_gas(
+pub(crate) fn evm_estimate_gas(
     rpc: &[String],
     from: &str,
     to: &str,
@@ -220,7 +220,7 @@ fn evm_nonce(rpc: &[String], address: &str) -> WalletResult<u64> {
 }
 
 /// Kirim transaksi EVM yang sudah dibangun: sign lokal + broadcast.
-fn evm_send_signed(
+pub(crate) fn evm_send_signed(
     app: &App,
     network_id: &str,
     rpc: &[String],
@@ -393,7 +393,7 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
     }
 
     // Custom token.
-    for token in app.storage.list_custom_tokens()? {
+    for token in app.session_custom_tokens()? {
         let network_name = wallet_networks::network_by_id(&token.network)
             .map(|n| n.name)
             .unwrap_or("EVM");
@@ -430,7 +430,22 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
         None
     };
     let failed_count = assets.iter().filter(|a| a.value["error"].is_string()).count();
+    // Snapshot riwayat portfolio (maks 1 per 5 menit, di storage).
+    // Hanya bila total lengkap: total parsial akan menyesatkan grafik.
+    if let (Some(total), 0) = (total_usd, failed_count) {
+        if let Ok(wallet_id) = app.session_wallet_id() {
+            let _ = app
+                .storage
+                .record_snapshot(wallet_id, net::now_unix() as i64, total);
+        }
+    }
+    let wallet_id = app.session_wallet_id().ok();
+    let wallet_name = wallet_id
+        .and_then(|id| app.storage.wallet_by_id(id).ok().flatten())
+        .map(|w| w.name);
     Ok(json!({
+        "wallet_id": wallet_id,
+        "wallet_name": wallet_name,
         "assets": assets.into_iter().map(|a| a.value).collect::<Vec<_>>(),
         "total_usd": total_usd,
         "updated_at": net::now_iso(),
@@ -443,7 +458,7 @@ pub fn get_portfolio(app: &App) -> WalletResult<Value> {
     }))
 }
 
-fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletResult<String> {
+pub(crate) fn fetch_native_balance(app: &App, network_id: &str, address: &str) -> WalletResult<String> {
     match network_id {
         "bitcoin" | "litecoin" => {
             let base = app.rpc_urls(network_id)?;
@@ -531,7 +546,7 @@ fn send_asset_info(app: &App, params: &SendParams) -> WalletResult<(u8, String)>
                 return Ok((known.decimals, known.symbol.to_string()));
             }
         }
-        for token in app.storage.list_custom_tokens()? {
+        for token in app.session_custom_tokens()? {
             if token.network == params.network_id
                 && token.contract_address.eq_ignore_ascii_case(contract)
             {
@@ -553,7 +568,7 @@ fn send_asset_info(app: &App, params: &SendParams) -> WalletResult<(u8, String)>
     Ok((network.decimals, network.symbol.to_string()))
 }
 
-fn validate_recipient(network_id: &str, to: &str) -> WalletResult<String> {
+pub(crate) fn validate_recipient(network_id: &str, to: &str) -> WalletResult<String> {
     match network_id {
         "bitcoin" => {
             wallet_bitcoin::decode_p2wpkh("bc", to)?;
@@ -909,16 +924,13 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
         }
     };
 
-    app.storage.upsert_transaction(&wallet_storage::TransactionRecord {
-        id: 0,
-        network: params.network_id.clone(),
-        tx_hash: tx_hash.clone(),
-        direction: "out".to_string(),
-        amount: format!("{} {}", format_units(&amount_raw, decimals), symbol),
-        fee: fee_display,
-        status: "pending".to_string(),
-        created_at: net::now_iso(),
-    })?;
+    app.record_transaction(
+        &params.network_id,
+        &tx_hash,
+        "out",
+        format!("{} {}", format_units(&amount_raw, decimals), symbol),
+        fee_display,
+    )?;
 
     Ok(json!({
         "tx_hash": tx_hash,
@@ -931,12 +943,13 @@ pub fn send_execute(app: &App, payload: &Value) -> WalletResult<Value> {
 
 pub fn get_history(app: &App, refresh: bool) -> WalletResult<Value> {
     let seed = app.session_seed()?;
+    let wallet_id = app.session_wallet_id()?;
     if refresh {
-        refresh_history(app, &seed);
+        refresh_history(app, &seed, wallet_id);
     }
     let transactions: Vec<Value> = app
         .storage
-        .list_transactions(100)?
+        .list_transactions(wallet_id, 100)?
         .into_iter()
         .map(|tx| {
             json!({
@@ -952,19 +965,30 @@ pub fn get_history(app: &App, refresh: bool) -> WalletResult<Value> {
             })
         })
         .collect();
-    Ok(json!({ "transactions": transactions }))
+    let wallet_name = app
+        .storage
+        .wallet_by_id(wallet_id)
+        .ok()
+        .flatten()
+        .map(|w| w.name);
+    Ok(json!({
+        "wallet_id": wallet_id,
+        "wallet_name": wallet_name,
+        "transactions": transactions,
+    }))
 }
 
 /// Perbarui status dari jaringan. Kegagalan per jaringan diabaikan
 /// (riwayat lokal tetap ditampilkan), bukan dikarang.
-fn refresh_history(app: &App, seed: &[u8; 64]) {
+fn refresh_history(app: &App, seed: &[u8; 64], wallet_id: i64) {
     // 1) Receipt EVM untuk tx pending lokal.
-    if let Ok(local) = app.storage.list_transactions(100) {
+    if let Ok(local) = app.storage.list_transactions(wallet_id, 100) {
         for tx in local.iter().filter(|t| t.status == "pending") {
             if wallet_networks::is_evm_network(&tx.network) {
                 if let Ok(rpc) = app.rpc_urls(&tx.network) {
                     if let Ok(Some(status)) = evm_receipt_status(&rpc, &tx.tx_hash) {
                         let _ = app.storage.update_transaction_status(
+                            wallet_id,
                             &tx.network,
                             &tx.tx_hash,
                             &status,
@@ -997,6 +1021,7 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
                         let _ = app.storage.upsert_transaction(
                             &wallet_storage::TransactionRecord {
                                 id: 0,
+                                wallet_id: Some(wallet_id),
                                 network: network_id.to_string(),
                                 tx_hash: txid.to_string(),
                                 direction: "chain".to_string(),
@@ -1033,6 +1058,7 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
                     let _ = app.storage.upsert_transaction(
                         &wallet_storage::TransactionRecord {
                             id: 0,
+                            wallet_id: Some(wallet_id),
                             network: "solana".to_string(),
                             tx_hash: signature.to_string(),
                             direction: "chain".to_string(),
@@ -1064,6 +1090,7 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
                     let _ = app.storage.upsert_transaction(
                         &wallet_storage::TransactionRecord {
                             id: 0,
+                            wallet_id: Some(wallet_id),
                             network: "tron".to_string(),
                             tx_hash: txid.to_string(),
                             direction: "chain".to_string(),
@@ -1081,14 +1108,14 @@ fn refresh_history(app: &App, seed: &[u8; 64]) {
 
 // ------------------------------------------------------- custom token/inspect
 
-struct TokenMetadata {
-    name: String,
-    symbol: String,
-    decimals: u8,
-    total_supply: U256,
+pub(crate) struct TokenMetadata {
+    pub(crate) name: String,
+    pub(crate) symbol: String,
+    pub(crate) decimals: u8,
+    pub(crate) total_supply: U256,
 }
 
-fn fetch_token_metadata(rpc: &[String], contract: &str) -> WalletResult<TokenMetadata> {
+pub(crate) fn fetch_token_metadata(rpc: &[String], contract: &str) -> WalletResult<TokenMetadata> {
     let name = evm_call(rpc, contract, &abi::simple_call_data("name()"))
         .and_then(|out| abi::decode_string(&out))
         .unwrap_or_else(|_| "Token tidak dikenal".to_string());
@@ -1112,7 +1139,7 @@ fn fetch_token_metadata(rpc: &[String], contract: &str) -> WalletResult<TokenMet
 }
 
 pub fn add_custom_token(app: &App, payload: &Value) -> WalletResult<Value> {
-    app.session_seed()?;
+    let wallet_id = app.session_wallet_id()?;
     let network = payload
         .get("network_id")
         .or_else(|| payload.get("network"))
@@ -1123,7 +1150,7 @@ pub fn add_custom_token(app: &App, payload: &Value) -> WalletResult<Value> {
     // Lookup metadata on-chain nyata; gagal = tidak disimpan.
     let rpc = app.rpc_urls(network)?;
     let metadata = fetch_token_metadata(&rpc, &checksummed)?;
-    let token = app.storage.add_custom_token(network, &checksummed)?;
+    let token = app.storage.add_custom_token(wallet_id, network, &checksummed)?;
     app.storage.update_custom_token_metadata(
         token.id,
         Some(&metadata.symbol),
@@ -1132,8 +1159,7 @@ pub fn add_custom_token(app: &App, payload: &Value) -> WalletResult<Value> {
         "onchain-metadata",
     )?;
     let saved = app
-        .storage
-        .list_custom_tokens()?
+        .session_custom_tokens()?
         .into_iter()
         .find(|t| t.id == token.id)
         .unwrap_or(token);
@@ -1350,7 +1376,7 @@ fn resolve_swap_token(
             return Ok((contract, known.decimals, known.symbol.to_string(), false));
         }
     }
-    for custom in app.storage.list_custom_tokens()? {
+    for custom in app.session_custom_tokens()? {
         if custom.network == network_id
             && custom.contract_address.eq_ignore_ascii_case(&contract)
         {
@@ -1632,6 +1658,17 @@ pub fn swap_execute(app: &App, payload: &Value) -> WalletResult<Value> {
             )));
         }
         approval_tx_hash = Some(hash);
+        // Catat approval yang dibuat swap ini agar muncul di
+        // list_approvals (source "tercatat") dan bisa di-revoke.
+        let _ = app.storage.record_approval(
+            app.session_wallet_id()?,
+            &params.network_id,
+            &quote.contract_in,
+            &quote.symbol_in,
+            dex.router,
+            &format!("{} Router", dex.dex_name),
+            &net::now_iso(),
+        );
     }
 
     let (signature, amount_in_arg, value) = if quote.is_native_in {
@@ -1689,22 +1726,19 @@ pub fn swap_execute(app: &App, payload: &Value) -> WalletResult<Value> {
         data,
     )?;
     let network = wallet_networks::network_by_id(&params.network_id).unwrap();
-    app.storage.upsert_transaction(&wallet_storage::TransactionRecord {
-        id: 0,
-        network: params.network_id.clone(),
-        tx_hash: tx_hash.clone(),
-        direction: "swap".to_string(),
-        amount: format!(
+    app.record_transaction(
+        &params.network_id,
+        &tx_hash,
+        "swap",
+        format!(
             "{} {} -> {} {}",
             params.amount,
             quote.symbol_in,
             format_units(&quote.amount_out_raw.to_string(), quote.decimals_out),
             quote.symbol_out
         ),
-        fee: format!("maks {} {}", format_wei_as_native(max_fee, 18), network.symbol),
-        status: "pending".to_string(),
-        created_at: net::now_iso(),
-    })?;
+        format!("maks {} {}", format_wei_as_native(max_fee, 18), network.symbol),
+    )?;
 
     Ok(json!({
         "tx_hash": tx_hash,

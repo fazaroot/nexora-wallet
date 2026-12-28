@@ -25,6 +25,31 @@
 
         </activity>
 
+        <!-- Pemindai QR kamera (scanQr) -->
+        <activity
+            android:name=".QrScanActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:label="Pindai QR"
+            android:theme="@style/AppTheme.NoActionBar" />
+
+        <!-- Foreground service relay MCP latar belakang (opt-in).
+             dataSync: menjaga koneksi relay tetap hidup; tidak ada
+             boot receiver, jadi tidak auto-start setelah reboot. -->
+        <service
+            android:name=".RelayService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Aksi Stop pada notifikasi persisten RelayService -->
+        <receiver
+            android:name=".RelayService$StopReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.fazax.nexora.wallet.action.STOP_RELAY_SERVICE" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -41,4 +66,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Unlock biometrik opsional (opt-in) -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Pemindai QR (runtime permission, hanya saat scanQr dipakai) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <!-- Notifikasi transaksi + notifikasi persisten relay (Android 13+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Foreground service relay MCP (opt-in dari frontend) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 </manifest>

@@ -1,6 +1,6 @@
 # Roadmap & Status Phase
 
-Status per v1.0.2. "Berfungsi" berarti kode nyata terhubung dan
+Status per v1.1.0. "Berfungsi" berarti kode nyata terhubung dan
 teruji unit/build; bukti perangkat POCO M6 dicatat terpisah dan
 tidak diklaim sebelum Astr menguji.
 
@@ -17,18 +17,33 @@ tidak diklaim sebelum Astr menguji.
 
 ## Belum terbukti di POCO M6
 
-- Install + buat/impor wallet + unlock (password dan biometrik).
+- Install + buat/impor wallet + unlock biometrik. (Impor frasa dompet lain dan saldo 0,21 USDT BEP-20 terbukti di POCO M6 pada v1.0.2.)
 - Balance nyata semua jaringan di jaringan seluler Astr (v1.0.0: BTC/LTC/BNB/SOL/TRX/USDT BEP-20 terbaca; ETH/POL gagal karena RPC default mati — diperbaiki v1.0.1, menunggu tes ulang).
 - Kirim testnet Sepolia/BSC Testnet, lalu mainnet jumlah kecil.
 - Swap quote + approval + swap jumlah kecil di BSC.
 - Relay MCP: HP online, Muse memanggil tools, draft muncul.
 - Auto-lock, FLAG_SECURE, performa Argon2id unlock.
 
-## Di luar scope v1.0.2
+## v1.1.0 (2026-12-29)
+
+Selesai di kode + unit test: scan QR + buku alamat + anti-poisoning,
+approval manager + revoke, multi-wallet dengan migrasi aman dari
+v1.0.2, notifikasi lokal + foreground service relay, grafik harga
+dan portofolio, WalletConnect v2 (Project ID bawaan, bisa diganti),
+SPL + TRC-20, backup terenkripsi. Inisialisasi Web3Wallet dan
+koneksi relay WalletConnect terverifikasi dari lingkungan build;
+pairing nyata ke dApp menunggu uji perangkat.
+
+Belum terbukti di POCO M6 untuk v1.1.0: scan QR kamera, foreground
+service di HyperOS, notifikasi, pairing/sign WalletConnect ke dApp,
+kirim SPL/TRC-20 nyata, restore backup antar-perangkat, ganti
+wallet. Multi-akun turunan (index alamat) ditunda jujur; multi-
+wallet penuh yang tersedia.
+
+## Di luar scope v1.1.0
 
 - Hardware wallet, multisig, account abstraction.
 - NFT, staking, bridge.
-- Token Solana SPL / TRC-20 transfer (alamat+saldo native saja).
 - Verifikasi source contract via explorer API key, holder indexer,
   simulasi honeypot penuh.
 - iOS.

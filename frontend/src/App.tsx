@@ -1,15 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-// Logo kripto terbundel lokal (offline), paket cryptocurrency-icons
-// lisensi CC0-1.0 — lihat README. Tidak ada fetch logo saat runtime.
-import btcLogo from 'cryptocurrency-icons/svg/color/btc.svg';
-import ltcLogo from 'cryptocurrency-icons/svg/color/ltc.svg';
-import ethLogo from 'cryptocurrency-icons/svg/color/eth.svg';
-import bnbLogo from 'cryptocurrency-icons/svg/color/bnb.svg';
-import polLogo from 'cryptocurrency-icons/svg/color/matic.svg';
-import solLogo from 'cryptocurrency-icons/svg/color/sol.svg';
-import trxLogo from 'cryptocurrency-icons/svg/color/trx.svg';
-import usdtLogo from 'cryptocurrency-icons/svg/color/usdt.svg';
 import {
   bridge,
   isNative,
@@ -28,10 +18,23 @@ import {
   type SendResult,
   type SwapQuote,
   type SwapResult,
+  type Contact,
+  type RecipientCheck,
   type TokenMetadata,
+  type WalletInfo,
   type WalletSettings,
   type WalletStatus,
 } from './bridge';
+import {
+  ApprovalsSection, BackupSection, ContactsSection, NotificationsSection,
+  SplTokensSection, Trc20TokensSection, WalletConnectSection, WalletManager,
+  WalletSwitcher, WcProposalModal, WcRequestModal, contactName,
+  type WcStatus,
+} from './features';
+import { networkMismatchWarning, parsePaymentQr, type ParsedPayment } from './qr';
+import { detectBalanceChanges, snapshotFromAssets, type BalanceSnapshot } from './balance';
+import { DEFAULT_WC_PROJECT_ID, caipChainToNetwork, personalSignParts } from './wc';
+import type { WcManager, WcProposal, WcRequest, WcSessionInfo } from './walletconnect';
 import {
   correctPrefixLength,
   isKnownWord,
@@ -40,38 +43,19 @@ import {
   splitPhrase,
   suggestWords,
 } from './mnemonic';
+import {
+  AssetLogo, CopyButton, EVM_NETWORKS, Header, ICONS, Icon, KvRow,
+  PortfolioChart, PriceChart, Sparkline, Warning, directionLabel, errText,
+  fmtDate, fmtUsd, networkLabel, notificationsState, notifyUser,
+  USDT_CONTRACT, sanitizeErrorText, shortAddr, txStatusClass, txStatusLabel, watchTxStatus,
+} from './ui';
 
 type Phase = 'loading' | 'browser' | 'error' | 'onboarding' | 'unlock' | 'main';
 type OnboardingStep = 'choose' | 'create' | 'mnemonic' | 'confirm' | 'import';
 type Page = 'dashboard' | 'assets' | 'send' | 'swap' | 'ai' | 'settings' | 'history';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.1.0';
 
-const NETWORK_LABEL: Record<string, string> = {
-  bitcoin: 'Bitcoin',
-  litecoin: 'Litecoin',
-  ethereum: 'Ethereum',
-  bnb: 'BNB Smart Chain',
-  polygon: 'Polygon',
-  solana: 'Solana',
-  tron: 'Tron',
-};
-
-function networkLabel(id: string): string {
-  return NETWORK_LABEL[id] || id.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-const EVM_NETWORKS = [
-  { id: 'ethereum', label: 'Ethereum', nativeSymbol: 'ETH' },
-  { id: 'bnb', label: 'BNB Smart Chain', nativeSymbol: 'BNB' },
-  { id: 'polygon', label: 'Polygon', nativeSymbol: 'POL' },
-];
-
-const USDT_CONTRACT: Record<string, string> = {
-  ethereum: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
-  bnb: '0x55d398326f99059fF775485246999027B3197955',
-  polygon: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
-};
 
 const AUTO_LOCK_OPTIONS = [
   { minutes: 1, label: '1 menit' },
@@ -96,199 +80,6 @@ export interface SendPrefill {
   amount?: string;
   note?: string;
   nonce: number;
-}
-
-function sanitizeErrorText(raw: string): string {
-  // Pertahanan terakhir di UI: body HTML/JSON mentah dari RPC tidak
-  // boleh tampil; buang tag, ratakan spasi, potong 160 karakter.
-  const noTags = raw.replace(/<[^>]*>/g, ' ');
-  const collapsed = noTags.replace(/\s+/g, ' ').trim();
-  const relabeled = collapsed.replace(/^Input tidak valid:\s*(POST|GET) gagal:/, 'Koneksi jaringan gagal:');
-  return relabeled.length > 160 ? `${relabeled.slice(0, 157).trimEnd()}…` : relabeled;
-}
-
-function errText(e: unknown): string {
-  return sanitizeErrorText(e instanceof Error ? e.message : String(e));
-}
-
-function fmtUsd(v: number | null | undefined): string {
-  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
-function fmtDate(raw: string | null | undefined): string {
-  if (!raw) return '—';
-  // Data lama v1.0.0 memakai format "epoch:<detik>"; tetap diformat.
-  const epochMatch = /^epoch:(\d+)$/.exec(raw.trim());
-  const d = epochMatch ? new Date(Number(epochMatch[1]) * 1000) : new Date(raw);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString('id-ID', {
-    day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
-  });
-}
-
-function txStatusLabel(status: string): string {
-  const s = status.toLowerCase();
-  if (s.includes('pend')) return 'Pending';
-  if (s.includes('confirm') || s.includes('success') || s === 'ok') return 'Terkonfirmasi';
-  if (s.includes('fail') || s.includes('error') || s.includes('revert')) return 'Gagal';
-  return status;
-}
-
-function txStatusClass(status: string): string {
-  const s = status.toLowerCase();
-  if (s.includes('pend')) return 'chip warn';
-  if (s.includes('confirm') || s.includes('success') || s === 'ok') return 'chip ok';
-  if (s.includes('fail') || s.includes('error') || s.includes('revert')) return 'chip danger';
-  return 'chip';
-}
-
-function directionLabel(direction: string): string {
-  const d = direction.toLowerCase();
-  if (d.includes('in') || d.includes('receive') || d.includes('masuk')) return 'Masuk';
-  if (d.includes('out') || d.includes('send') || d.includes('keluar')) return 'Keluar';
-  return direction;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-}
-
-function Icon({ d }: { d: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"
-      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d={d} />
-    </svg>
-  );
-}
-
-const ICONS = {
-  dashboard: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
-  assets: 'M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5',
-  send: 'M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z',
-  swap: 'M7 4L3 8l4 4M3 8h13M17 20l4-4-4-4M21 16H8',
-  ai: 'M12 3a4 4 0 014 4v1a4 4 0 01-8 0V7a4 4 0 014-4zM5 21v-1a7 7 0 0114 0v1',
-  settings:
-    'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12a7 7 0 00-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 00-2-1.2L14 3h-4l-.5 2.6a7 7 0 00-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 005 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 002 1.2L10 21h4l.5-2.6a7 7 0 002-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z',
-  lock: 'M6 11V8a6 6 0 0112 0v3M5 11h14v10H5zM12 15v2',
-  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
-  check: 'M4 12.5l5 5L20 6.5',
-  star: 'M12 3l2.7 5.6 6.1.8-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.4l6.1-.8L12 3z',
-  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6',
-  alert: 'M12 3L2 20h20L12 3zM12 10v5M12 18.2v.3',
-  shield: 'M12 3l8 3v6c0 4.5-3.2 7.7-8 9-4.8-1.3-8-4.5-8-9V6l8-3zM9 12l2 2 4-4',
-  refresh: 'M21 12a9 9 0 11-2.6-6.4M21 3v6h-6',
-  close: 'M6 6l12 12M18 6L6 18',
-  external: 'M14 4h6v6M20 4L10 14M20 14v6H4V4h6',
-  fingerprint: 'M12 11a3 3 0 013 3c0 2-.5 4-1 5M9 14c0 3-.5 5-1.5 6.5M5.5 10a7 7 0 0113 0c0 3-.3 5.5-1 8M12 8a6 6 0 00-6 6c0 2.5-.5 4.5-1.5 6',
-};
-
-const ASSET_LOGOS: Record<string, string> = {
-  BTC: btcLogo, LTC: ltcLogo, ETH: ethLogo, BNB: bnbLogo,
-  POL: polLogo, MATIC: polLogo, SOL: solLogo, TRX: trxLogo, USDT: usdtLogo,
-};
-
-const NETWORK_BADGE: Record<string, string> = {
-  ethereum: 'ERC-20', bnb: 'BEP-20', polygon: 'Polygon',
-  sepolia: 'Sepolia', 'bsc-testnet': 'BSC Testnet',
-};
-
-function AssetLogo({ asset }: { asset: PortfolioAsset }) {
-  const logo = ASSET_LOGOS[asset.symbol.toUpperCase()];
-  const badge = asset.kind === 'token' ? NETWORK_BADGE[asset.network_id] : undefined;
-  return (
-    <span className="asset-logo-wrap" aria-hidden="true">
-      {logo ? (
-        <img className="asset-logo" src={logo} alt="" width={44} height={44} />
-      ) : (
-        <span className="asset-logo asset-logo-fallback">
-          {asset.symbol.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?'}
-        </span>
-      )}
-      {badge ? <span className="asset-net-badge">{badge}</span> : null}
-    </span>
-  );
-}
-
-function Logo() {
-  return (
-    <svg className="logo" viewBox="0 0 48 48" aria-hidden="true">
-      <circle cx="24" cy="24" r="19" fill="none" stroke="#FF842E" strokeWidth="2.4"
-        strokeDasharray="86 34" strokeLinecap="round" transform="rotate(-35 24 24)" />
-      <circle cx="24" cy="24" r="11.5" fill="none" stroke="rgba(255,170,100,.55)" strokeWidth="1.6" />
-      <circle cx="24" cy="24" r="5" fill="#FF842E" />
-      <circle cx="39" cy="13" r="3" fill="#FFAA64" />
-    </svg>
-  );
-}
-
-function Header({ sub, pill }: { sub: string; pill?: string }) {
-  return (
-    <header className="top">
-      <Logo />
-      <div>
-        <h1>NEXORA <span>Wallet</span></h1>
-        <p>{sub}</p>
-      </div>
-      {pill ? <span className="pill">{pill}</span> : null}
-    </header>
-  );
-}
-
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
-  return (
-    <button
-      type="button"
-      className="btn small ghost"
-      aria-label={label}
-      onClick={async (e) => {
-        e.stopPropagation();
-        const ok = await copyText(text);
-        setState(ok ? 'ok' : 'fail');
-        window.setTimeout(() => setState('idle'), 2000);
-      }}
-    >
-      <Icon d={state === 'ok' ? ICONS.check : ICONS.copy} />
-      {state === 'ok' ? 'Tersalin' : state === 'fail' ? 'Gagal menyalin' : 'Salin'}
-    </button>
-  );
-}
-
-function Warning({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="warn-box" role="alert">
-      <Icon d={ICONS.alert} />
-      <div>{children}</div>
-    </div>
-  );
-}
-
-function KvRow({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="kv-row">
-      <span className="kv-label">{label}</span>
-      <span className="kv-value">{children}</span>
-    </div>
-  );
 }
 
 function RelayUrlForm({
@@ -358,6 +149,20 @@ export default function App() {
   const [historyError, setHistoryError] = useState('');
   const [selectedAsset, setSelectedAsset] = useState<PortfolioAsset | null>(null);
   const [sendPrefill, setSendPrefill] = useState<SendPrefill | null>(null);
+  const [wallets, setWallets] = useState<WalletInfo[]>([]);
+  const [activeWalletId, setActiveWalletId] = useState<string | number | null>(null);
+  const [activeWalletName, setActiveWalletName] = useState('');
+  // WalletConnect (manager dibuat dinamis; request tampil sebagai modal global)
+  const [wcStatus, setWcStatus] = useState<WcStatus>('off');
+  const [wcError, setWcError] = useState('');
+  const [wcSessions, setWcSessions] = useState<WcSessionInfo[]>([]);
+  const [wcProposals, setWcProposals] = useState<WcProposal[]>([]);
+  const [wcRequests, setWcRequests] = useState<WcRequest[]>([]);
+  const wcManagerRef = useRef<WcManager | null>(null);
+  const wcProjectRef = useRef('');
+  const addressesRef = useRef<Address[]>([]);
+  addressesRef.current = addresses;
+  const balanceSnapshotRef = useRef<BalanceSnapshot | null>(null);
 
   const relayUrl = settings?.relay_url ?? status?.relay_url ?? '';
   const autoLockMinutes = settings?.auto_lock_minutes ?? status?.auto_lock_minutes ?? 5;
@@ -392,6 +197,34 @@ export default function App() {
     setAddresses(addrs);
   }, []);
 
+  const applyWalletList = useCallback(
+    (list: WalletInfo[] | undefined, activeId?: string | number | null, activeName?: string | null) => {
+      if (list) setWallets(list);
+      const active = list?.find((w) => w.active) ??
+        list?.find((w) => activeId !== undefined && activeId !== null && String(w.id) === String(activeId));
+      if (activeId !== undefined) setActiveWalletId(activeId ?? active?.id ?? null);
+      else if (active) setActiveWalletId(active.id);
+      if (activeName) setActiveWalletName(activeName);
+      else if (active) setActiveWalletName(active.name);
+    },
+    [],
+  );
+
+  const refreshWallets = useCallback(async () => {
+    try {
+      const res = await bridge.listWallets();
+      applyWalletList(res.wallets, res.active_wallet_id);
+    } catch {
+      try {
+        const st = await bridge.status();
+        setStatus(st);
+        applyWalletList(st.wallets, st.active_wallet_id, st.active_wallet_name);
+      } catch {
+        // daftar wallet bersifat pelengkap; alur utama tetap jalan
+      }
+    }
+  }, [applyWalletList]);
+
   const lockNow = useCallback(async (reason?: string) => {
     try {
       await bridge.lock();
@@ -403,6 +236,7 @@ export default function App() {
     setHistory([]);
     setSelectedAsset(null);
     setSendPrefill(null);
+    balanceSnapshotRef.current = null;
     setPage('dashboard');
     setLockNotice(reason || '');
     setPhase('unlock');
@@ -417,15 +251,23 @@ export default function App() {
       setLockNotice('');
       setPage('dashboard');
       setPhase('main');
+      balanceSnapshotRef.current = null;
       try {
-        setSettings(await bridge.getSettings());
+        const loaded = await bridge.getSettings();
+        setSettings(loaded);
+        notificationsState.enabled = !!loaded.notifications_enabled;
+        if (loaded.background_service_enabled) {
+          // Pastikan foreground service jalan lagi setelah unlock/reboot app.
+          void bridge.setBackgroundService(true, loaded.relay_url).catch(() => undefined);
+        }
       } catch {
         // Nilai dari status awal tetap dipakai.
       }
+      void refreshWallets();
       void refreshPortfolio();
       void refreshHistory(false);
     },
-    [refreshHistory, refreshPortfolio],
+    [refreshHistory, refreshPortfolio, refreshWallets],
   );
 
   const loadStatus = useCallback(async () => {
@@ -438,6 +280,7 @@ export default function App() {
     try {
       const s = await bridge.status();
       setStatus(s);
+      applyWalletList(s.wallets, s.active_wallet_id, s.active_wallet_name);
       if (!s.vault_exists) {
         setPhase('onboarding');
       } else if (s.locked) {
@@ -450,7 +293,7 @@ export default function App() {
       setLoadError(errText(e));
       setPhase('error');
     }
-  }, [enterMain]);
+  }, [applyWalletList, enterMain]);
 
   useEffect(() => {
     void loadStatus();
@@ -476,6 +319,195 @@ export default function App() {
       window.removeEventListener('keydown', arm);
     };
   }, [phase, autoLockMinutes]);
+
+  // Sinkron flag notifikasi global dari pengaturan.
+  useEffect(() => {
+    notificationsState.enabled = !!settings?.notifications_enabled;
+  }, [settings?.notifications_enabled]);
+
+  // Snapshot saldo terakhir (basis perbandingan polling berkala).
+  useEffect(() => {
+    if (portfolio) balanceSnapshotRef.current = snapshotFromAssets(portfolio.assets);
+  }, [portfolio]);
+
+  // Polling hemat saat background service aktif: cek saldo ~90 detik,
+  // notifikasi hanya perubahan berarti (lihat balance.ts).
+  const bgPolling = phase === 'main' && !!settings?.background_service_enabled;
+  useEffect(() => {
+    if (!bgPolling) return;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const fresh = await bridge.getPortfolio();
+        if (!alive) return;
+        const prev = balanceSnapshotRef.current;
+        const next = snapshotFromAssets(fresh.assets);
+        if (prev) {
+          for (const change of detectBalanceChanges(prev, next)) {
+            notifyUser(
+              change.direction === 'masuk'
+                ? `Saldo ${change.symbol} bertambah`
+                : `Saldo ${change.symbol} berkurang`,
+              `${change.symbol} di ${networkLabel(change.networkId)}: ${change.from} menjadi ${change.to}` +
+                (change.usdDelta !== null
+                  ? ` (${change.usdDelta >= 0 ? '+' : '−'}$${Math.abs(change.usdDelta).toFixed(2)})`
+                  : ''),
+            );
+          }
+        }
+        setPortfolio(fresh);
+      } catch {
+        // Polling berikutnya mencoba lagi; jangan ganggu UI.
+      }
+    };
+    const timer = window.setInterval(() => void tick(), 90_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [bgPolling]);
+
+  // WalletConnect: Project ID setting pengguna, fallback bawaan Astr.
+  const wcProjectId = settings?.wc_project_id?.trim() || DEFAULT_WC_PROJECT_ID;
+  useEffect(() => {
+    if (phase !== 'main') return;
+    if (!wcProjectId) {
+      setWcStatus('off');
+      wcManagerRef.current = null;
+      wcProjectRef.current = '';
+      setWcSessions([]);
+      return;
+    }
+    if (wcProjectRef.current === wcProjectId && wcManagerRef.current) return;
+    let alive = true;
+    setWcStatus('loading');
+    setWcError('');
+    void (async () => {
+      try {
+        const { createWcManager } = await import('./walletconnect');
+        const manager = await createWcManager(
+          wcProjectId,
+          () =>
+            addressesRef.current.find((a) => a.network_id === 'ethereum')?.address ??
+            addressesRef.current.find((a) =>
+              ['bnb', 'polygon'].includes(a.network_id),
+            )?.address ??
+            '',
+          {
+            onProposal: (proposal) =>
+              setWcProposals((prev) =>
+                prev.some((x) => x.id === proposal.id) ? prev : [...prev, proposal],
+              ),
+            onRequest: (request) =>
+              setWcRequests((prev) =>
+                prev.some((x) => x.id === request.id && x.topic === request.topic)
+                  ? prev
+                  : [...prev, request],
+              ),
+            onSessionsChanged: setWcSessions,
+            onError: (message) => setWcError(message),
+          },
+        );
+        if (!alive) return;
+        wcManagerRef.current = manager;
+        wcProjectRef.current = wcProjectId;
+        setWcSessions(manager.listSessions());
+        setWcStatus('ready');
+      } catch (e) {
+        if (!alive) return;
+        wcManagerRef.current = null;
+        wcProjectRef.current = '';
+        setWcStatus('error');
+        setWcError(
+          `WalletConnect gagal dimuat/diaktifkan: ${errText(e)}. Periksa Project ID dan koneksi internet.`,
+        );
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [phase, wcProjectId]);
+
+  const switchWallet = useCallback(
+    async (wallet: WalletInfo, password: string) => {
+      const res = await bridge.switchWallet(wallet.id, password);
+      setActiveWalletId(wallet.id);
+      setActiveWalletName(wallet.name);
+      if (res.wallets) applyWalletList(res.wallets, wallet.id, wallet.name);
+      setSelectedAsset(null);
+      setSendPrefill(null);
+      await enterMain(res.addresses);
+    },
+    [applyWalletList, enterMain],
+  );
+
+  const onWalletChanged = useCallback(async () => {
+    // Setelah tambah/rename/hapus wallet: muat ulang semuanya.
+    await refreshWallets();
+    try {
+      const { addresses: addrs } = await bridge.getAddresses();
+      setAddresses(addrs);
+    } catch {
+      // Wallet aktif mungkin terhapus & vault terkunci: kunci UI.
+      await lockNow('Wallet aktif berubah. Buka wallet untuk melanjutkan.');
+      return;
+    }
+    balanceSnapshotRef.current = null;
+    void refreshPortfolio();
+    void refreshHistory(false);
+  }, [lockNow, refreshHistory, refreshPortfolio, refreshWallets]);
+
+  const wcApproveRequest = useCallback(async (request: WcRequest, password: string) => {
+    const manager = wcManagerRef.current;
+    if (!manager) throw new Error('WalletConnect belum aktif.');
+    const network = caipChainToNetwork(request.chainId);
+    if (!network) throw new Error(`Jaringan ${request.chainId} tidak didukung.`);
+    let result: unknown;
+    if (request.method === 'personal_sign') {
+      const parts = personalSignParts(request.params);
+      if (!parts) throw new Error('Parameter personal_sign tidak terbaca.');
+      const res = await bridge.wcPersonalSign(parts.message, password);
+      result = res.signature;
+    } else if (request.method === 'eth_signTypedData_v4') {
+      const params = Array.isArray(request.params) ? request.params : [];
+      const typed = typeof params[1] === 'string' ? params[1] : JSON.stringify(params[1] ?? {});
+      const res = await bridge.wcSignTypedData(typed, password);
+      result = res.signature;
+    } else if (request.method === 'eth_sendTransaction') {
+      const tx = (Array.isArray(request.params) ? request.params[0] : request.params) as
+        | Record<string, unknown>
+        | undefined;
+      if (!tx || typeof tx.to !== 'string') throw new Error('Parameter transaksi tidak terbaca.');
+      let valueWei = '0';
+      if (typeof tx.value === 'string' && tx.value.trim()) {
+        valueWei = BigInt(tx.value.trim()).toString();
+      }
+      const res = await bridge.wcSendTransaction({
+        network_id: network,
+        to: tx.to,
+        value_wei: valueWei,
+        data: typeof tx.data === 'string' && tx.data ? tx.data : '0x',
+        password,
+      });
+      result = res.tx_hash;
+      notifyUser('Transaksi dApp terkirim', `Tx ${shortAddr(res.tx_hash, 10, 6)} dikirim via WalletConnect.`);
+      watchTxStatus(res.tx_hash, 'Transaksi dApp');
+      void refreshPortfolio();
+      void refreshHistory(true);
+    } else {
+      throw new Error(`Metode ${request.method} tidak didukung.`);
+    }
+    await manager.respondRequest(request.topic, request.id, result);
+    setWcRequests((prev) => prev.filter((x) => !(x.id === request.id && x.topic === request.topic)));
+  }, [refreshHistory, refreshPortfolio]);
+
+  const wcRejectRequest = useCallback(async (request: WcRequest) => {
+    const manager = wcManagerRef.current;
+    if (manager) {
+      await manager.rejectRequest(request.topic, request.id, 'Ditolak pengguna di NEXORA Wallet.');
+    }
+    setWcRequests((prev) => prev.filter((x) => !(x.id === request.id && x.topic === request.topic)));
+  }, []);
 
   const openSend = useCallback((prefill: Omit<SendPrefill, 'nonce'> | null) => {
     setSendPrefill(prefill ? { ...prefill, nonce: Date.now() } : null);
@@ -547,6 +579,8 @@ export default function App() {
     return (
       <Unlock
         notice={lockNotice}
+        wallets={wallets}
+        activeWalletId={activeWalletId}
         onDone={(addrs) => void enterMain(addrs)}
       />
     );
@@ -560,6 +594,10 @@ export default function App() {
       <div key={page} className="page-enter">
       {page === 'dashboard' && (
         <Dashboard
+          wallets={wallets}
+          activeWalletId={activeWalletId}
+          activeWalletName={activeWalletName}
+          onSwitchWallet={switchWallet}
           portfolio={portfolio}
           portfolioBusy={portfolioBusy}
           portfolioError={portfolioError}
@@ -583,6 +621,7 @@ export default function App() {
           onSendToken={(networkId, contract, symbol) =>
             openSend({ network_id: networkId, contract_address: contract, symbol })
           }
+          onExecuted={onTxExecuted}
         />
       )}
       {page === 'send' && (
@@ -626,6 +665,9 @@ export default function App() {
                     auto_lock_minutes: autoLockMinutes,
                     rpc_urls: {},
                     testnets_enabled: false,
+                    notifications_enabled: false,
+                    background_service_enabled: false,
+                    wc_project_id: '',
                     ...patch,
                   },
             )
@@ -635,6 +677,35 @@ export default function App() {
             await refreshPortfolio();
           }}
           onLock={() => void lockNow('Wallet dikunci manual.')}
+          wallets={wallets}
+          activeWalletId={activeWalletId}
+          onSwitchWallet={switchWallet}
+          onWalletChanged={onWalletChanged}
+          onBackupImported={async () => {
+            await refreshWallets();
+            await lockNow(
+              'Backup terimpor. Buka wallet dengan kata sandi wallet dari backup.',
+            );
+          }}
+          wcProjectId={settings?.wc_project_id?.trim() ?? ''}
+          wcStatus={wcStatus}
+          wcError={wcError}
+          wcSessions={wcSessions}
+          onSaveWcProjectId={async (id) => {
+            await bridge.setWcProjectId(id);
+            wcManagerRef.current = null;
+            wcProjectRef.current = '';
+            setSettings((prev) => (prev ? { ...prev, wc_project_id: id } : prev));
+          }}
+          onWcPair={async (uri) => {
+            if (!wcManagerRef.current) throw new Error('WalletConnect belum aktif.');
+            await wcManagerRef.current.pair(uri);
+          }}
+          onWcDisconnect={async (topic) => {
+            if (!wcManagerRef.current) throw new Error('WalletConnect belum aktif.');
+            await wcManagerRef.current.disconnect(topic);
+            setWcSessions(wcManagerRef.current.listSessions());
+          }}
         />
       )}
       {page === 'history' && (
@@ -658,6 +729,27 @@ export default function App() {
               symbol: selectedAsset.symbol,
             })
           }
+        />
+      ) : null}
+      {wcProposals[0] ? (
+        <WcProposalModal
+          proposal={wcProposals[0]}
+          onApprove={async (id) => {
+            if (!wcManagerRef.current) throw new Error('WalletConnect belum aktif.');
+            await wcManagerRef.current.approveProposal(id);
+            setWcProposals((prev) => prev.filter((x) => x.id !== id));
+            setWcSessions(wcManagerRef.current.listSessions());
+          }}
+          onReject={async (id) => {
+            if (wcManagerRef.current) await wcManagerRef.current.rejectProposal(id);
+            setWcProposals((prev) => prev.filter((x) => x.id !== id));
+          }}
+        />
+      ) : wcRequests[0] ? (
+        <WcRequestModal
+          request={wcRequests[0]}
+          onApprove={wcApproveRequest}
+          onReject={wcRejectRequest}
         />
       ) : null}
       <nav className="bottom-nav" aria-label="Navigasi utama">
@@ -692,6 +784,7 @@ export default function App() {
 
 function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
   const [step, setStep] = useState<OnboardingStep>('choose');
+  const [walletName, setWalletName] = useState('');
   const [wordCount, setWordCount] = useState<12 | 24>(12);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -753,7 +846,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
   const create = async () => {
     setBusy(true); setError('');
     try {
-      const res = await bridge.createWallet(password, wordCount);
+      const res = await bridge.createWallet(password, wordCount, walletName.trim() || undefined);
       setMnemonic(res.mnemonic);
       setPendingAddresses(res.addresses);
       setPassword('');
@@ -861,7 +954,7 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
   const importWallet = async () => {
     setBusy(true); setError('');
     try {
-      const res = await bridge.importWallet(slots.join(' '), password);
+      const res = await bridge.importWallet(slots.join(' '), password, walletName.trim() || undefined);
       setSlots(Array(importCount).fill(''));
       setPassword('');
       setConfirm('');
@@ -908,6 +1001,12 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
       {step === 'create' && (
         <div className="card page-enter">
           <h2>Buat Wallet Baru</h2>
+          <label className="field">
+            <span>Nama wallet (opsional)</span>
+            <input type="text" value={walletName}
+              onChange={(e) => setWalletName(e.target.value)}
+              placeholder="mis. Wallet Utama" />
+          </label>
           <span className="field-label">Jumlah kata frasa pemulihan</span>
           <div className="segmented" role="group" aria-label="Jumlah kata">
             {([12, 24] as const).map((n) => (
@@ -1073,6 +1172,12 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
             memasukkan frasa pemulihan ke situs web atau aplikasi lain yang tidak
             kamu percaya.
           </Warning>
+          <label className="field">
+            <span>Nama wallet (opsional)</span>
+            <input type="text" value={walletName}
+              onChange={(e) => setWalletName(e.target.value)}
+              placeholder="mis. Wallet Impor" />
+          </label>
           <span className="field-label">Jumlah kata frasa dari dompet lamamu</span>
           <div className="segmented" role="group" aria-label="Jumlah kata impor">
             {([12, 24] as const).map((n) => (
@@ -1190,8 +1295,29 @@ function Onboarding({ onDone }: { onDone: (addrs: Address[]) => void }) {
   );
 }
 
-function Unlock({ notice, onDone }: { notice: string; onDone: (addrs: Address[]) => void }) {
+function Unlock({
+  notice,
+  wallets,
+  activeWalletId,
+  onDone,
+}: {
+  notice: string;
+  wallets: WalletInfo[];
+  activeWalletId: string | number | null;
+  onDone: (addrs: Address[]) => void;
+}) {
   const [password, setPassword] = useState('');
+  const [selectedWalletId, setSelectedWalletId] = useState<string>(
+    activeWalletId !== null ? String(activeWalletId) : '',
+  );
+  const selectedWallet =
+    wallets.find((w) => String(w.id) === selectedWalletId) ??
+    wallets.find((w) => w.active) ??
+    wallets[0];
+  const isActiveSelected =
+    !selectedWallet ||
+    String(selectedWallet.id) === String(activeWalletId) ||
+    selectedWallet.active;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [biometric, setBiometric] = useState<BiometricStatus | null>(null);
@@ -1208,7 +1334,10 @@ function Unlock({ notice, onDone }: { notice: string; onDone: (addrs: Address[])
   const submit = async () => {
     setBusy(true); setError('');
     try {
-      const res = await bridge.unlock(password);
+      const res = await bridge.unlock(
+        password,
+        selectedWallet ? selectedWallet.id : undefined,
+      );
       setPassword('');
       onDone(res.addresses);
     } catch (e) {
@@ -1237,15 +1366,38 @@ function Unlock({ notice, onDone }: { notice: string; onDone: (addrs: Address[])
         <div className="lock-badge"><Icon d={ICONS.lock} /></div>
         <h2 className="center-text">Vault Terkunci</h2>
         {notice ? <p className="muted center-text">{notice}</p> : null}
-        {biometric?.available && biometric.enabled ? (
+        {wallets.length > 1 ? (
+          <label className="field">
+            <span>Pilih wallet yang dibuka</span>
+            <select
+              value={selectedWallet ? String(selectedWallet.id) : ''}
+              onChange={(e) => { setSelectedWalletId(e.target.value); setError(''); }}
+            >
+              {wallets.map((w) => (
+                <option key={String(w.id)} value={String(w.id)}>
+                  {w.name}{w.active ? ' (terakhir aktif)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : wallets.length === 1 ? (
+          <p className="muted center-text">Wallet: {wallets[0].name}</p>
+        ) : null}
+        {biometric?.available && biometric.enabled && isActiveSelected ? (
           <button type="button" className="btn primary block big" disabled={bioBusy || busy}
             onClick={() => void submitBiometric()}>
             <Icon d={ICONS.fingerprint} />
             {bioBusy ? 'Menunggu biometrik…' : 'Unlock Biometrik'}
           </button>
         ) : null}
+        {biometric?.available && biometric.enabled && !isActiveSelected ? (
+          <p className="muted small-text">
+            Unlock biometrik hanya untuk wallet terakhir aktif. Wallet ini dibuka
+            dengan kata sandinya sendiri.
+          </p>
+        ) : null}
         <label className="field">
-          <span>Kata sandi vault</span>
+          <span>Kata sandi vault{selectedWallet ? ` (${selectedWallet.name})` : ''}</span>
           <input
             type="password"
             autoComplete="current-password"
@@ -1305,6 +1457,11 @@ function AssetRow({
           {asset.balance_display ?? '—'}
         </span>
         <span className="muted small-text">{fmtUsd(asset.usd_value)}</span>
+        {['BTC', 'LTC', 'ETH', 'BNB', 'POL', 'SOL', 'TRX', 'USDT'].includes(
+          asset.symbol.toUpperCase(),
+        ) ? (
+          <Sparkline symbol={asset.symbol.toUpperCase()} />
+        ) : null}
       </span>
     </button>
   );
@@ -1356,6 +1513,7 @@ function AssetDetailModal({
           {asset.error ? <p className="error">{sanitizeErrorText(asset.error)}</p> : null}
         </div>
 
+        <PriceChart symbol={asset.symbol.toUpperCase()} />
         <h3 className="subhead">Terima {asset.symbol}</h3>
         <div className="qr-wrap">
           {qr ? (
@@ -1431,6 +1589,10 @@ function HistoryList({ transactions, limit }: { transactions: HistoryTx[]; limit
 }
 
 function Dashboard({
+  wallets,
+  activeWalletId,
+  activeWalletName,
+  onSwitchWallet,
   portfolio,
   portfolioBusy,
   portfolioError,
@@ -1442,6 +1604,10 @@ function Dashboard({
   onOpenHistory,
   onTapAsset,
 }: {
+  wallets: WalletInfo[];
+  activeWalletId: string | number | null;
+  activeWalletName: string;
+  onSwitchWallet: (wallet: WalletInfo, password: string) => Promise<void>;
   portfolio: Portfolio | null;
   portfolioBusy: boolean;
   portfolioError: string;
@@ -1455,6 +1621,12 @@ function Dashboard({
 }) {
   return (
     <>
+      <WalletSwitcher
+        wallets={wallets}
+        activeWalletId={activeWalletId}
+        activeWalletName={activeWalletName}
+        onSwitch={onSwitchWallet}
+      />
       <div className="card">
         <h2>Total Portofolio</h2>
         <div className="total-usd">{portfolio ? `${fmtUsd(portfolio.total_usd)}${portfolio.partial ? '*' : ''}` : '—'}</div>
@@ -1481,6 +1653,7 @@ function Dashboard({
           </p>
         ) : null}
         {portfolioError ? <p className="error">{portfolioError}</p> : null}
+        <PortfolioChart refreshKey={portfolio?.updated_at ?? 'awal'} />
         <button type="button" className="btn ghost block" disabled={portfolioBusy}
           onClick={onRefreshPortfolio}>
           <Icon d={ICONS.refresh} />
@@ -1581,6 +1754,7 @@ function Assets({
   onRefreshPortfolio,
   onTapAsset,
   onSendToken,
+  onExecuted,
 }: {
   addresses: Address[];
   portfolio: Portfolio | null;
@@ -1589,7 +1763,10 @@ function Assets({
   onRefreshPortfolio: () => void;
   onTapAsset: (asset: PortfolioAsset) => void;
   onSendToken: (networkId: string, contract: string, symbol: string) => void;
+  onExecuted: () => void;
 }) {
+  const solAddress = addresses.find((a) => a.network_id === 'solana')?.address ?? '';
+  const tronAddress = addresses.find((a) => a.network_id === 'tron')?.address ?? '';
   return (
     <>
       <h2 className="section-head">Aset &amp; Saldo</h2>
@@ -1639,6 +1816,9 @@ function Assets({
         sama dengan jaringan alamat terima sebelum menerima aset.
       </p>
       <CustomTokens onSendToken={onSendToken} onChanged={onRefreshPortfolio} />
+      <SplTokensSection receiveAddress={solAddress} onExecuted={onExecuted} />
+      <Trc20TokensSection receiveAddress={tronAddress} onExecuted={onExecuted} />
+      <ApprovalsSection onExecuted={onExecuted} />
     </>
   );
 }
@@ -1973,6 +2153,22 @@ function SendPage({
   const [result, setResult] = useState<SendResult | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  // v1.1.0: QR, kontak, anti-poisoning
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [qrWarnings, setQrWarnings] = useState<string[]>([]);
+  const [qrTokenOption, setQrTokenOption] = useState<SendAssetOption | null>(null);
+  const [showPasteQr, setShowPasteQr] = useState(false);
+  const [pasteQr, setPasteQr] = useState('');
+  const [recipientCheck, setRecipientCheck] = useState<RecipientCheck | null>(null);
+  const [poisonAck, setPoisonAck] = useState(false);
+  const [saveContactName, setSaveContactName] = useState('');
+  const [contactSaved, setContactSaved] = useState('');
+
+  useEffect(() => {
+    bridge.listContacts()
+      .then((res) => setContacts(res.contacts))
+      .catch(() => setContacts([]));
+  }, []);
 
   useEffect(() => {
     // Portofolio bisa termuat setelah halaman dibuka; pastikan pilihan valid.
@@ -1989,11 +2185,125 @@ function SendPage({
     setPreview(null);
     setConfirmed(false);
     setResult(null);
+    setPoisonAck(false);
+  };
+
+  const poisoningText = (() => {
+    const w = recipientCheck?.poisoning_warning;
+    if (!w) return '';
+    if (typeof w === 'string') return w;
+    const similar = contactName(recipientCheck?.similar_contact);
+    return similar
+      ? `Alamat ini sangat mirip kontak "${similar}" tetapi TIDAK sama. Ini pola address poisoning: penipu membuat alamat yang awal/akhirnya mirip agar kamu salah salin.`
+      : 'Alamat ini mirip alamat yang dikenal tetapi tidak sama persis. Ini pola address poisoning.';
+  })();
+
+  // Cek penerima (validasi + poisoning) dengan debounce saat alamat/jaringan berubah.
+  useEffect(() => {
+    setRecipientCheck(null);
+    setPoisonAck(false);
+    if (!selected || to.trim().length < 8) return;
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      bridge.checkRecipient(to.trim(), selected.network_id)
+        .then((res) => { if (alive) setRecipientCheck(res); })
+        .catch(() => { if (alive) setRecipientCheck(null); });
+    }, 600);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [to, selected?.network_id]);
+
+  const applyParsedQr = (parsed: ParsedPayment) => {
+    const warnings = [...parsed.warnings];
+    if (selected) {
+      const mismatch = networkMismatchWarning(parsed, selected.network_id, networkLabel);
+      if (mismatch) warnings.push(mismatch);
+    }
+    setTo(parsed.address);
+    if (parsed.amount) setAmount(parsed.amount);
+    if (parsed.label) warnings.push(`Label dari QR: ${parsed.label}`);
+    if (parsed.amountRaw && !parsed.amount) {
+      warnings.push(`Jumlah mentah dari QR: ${parsed.amountRaw} (satuan terkecil token). Isi jumlah desimal manual setelah memastikan desimal tokennya.`);
+    }
+    // Token transfer EIP-681: tawarkan pilihan aset tokennya, jangan ganti diam-diam.
+    let tokenOption: SendAssetOption | null = null;
+    if (parsed.tokenContract) {
+      tokenOption =
+        allOptions.find(
+          (o) => o.contract_address?.toLowerCase() === parsed.tokenContract?.toLowerCase(),
+        ) ?? null;
+      if (!tokenOption) {
+        warnings.push(
+          `Token contract ${shortAddr(parsed.tokenContract, 10, 8)} belum ada di daftar asetmu. Tambahkan dulu lewat Token Kustom di menu Aset, atau pastikan aset terpilih memang token itu.`,
+        );
+      } else if (selected && tokenOption.key !== selected.key) {
+        warnings.push(
+          `QR ini untuk token ${tokenOption.symbol} di ${tokenOption.network_name}, sedangkan aset terpilih ${selected.symbol} di ${selected.network_name}. Aset tidak diganti otomatis.`,
+        );
+      }
+    }
+    if (parsed.splTokenMint) {
+      warnings.push('Untuk token SPL ini, gunakan bagian Token SPL di menu Aset.');
+    }
+    setQrTokenOption(tokenOption && tokenOption.key !== selectedKey ? tokenOption : null);
+    setQrWarnings(warnings);
+    invalidate();
+  };
+
+  const applyQrText = (text: string) => {
+    const parsed = parsePaymentQr(text);
+    if (!parsed) {
+      setError(
+        'QR/teks ini tidak terbaca sebagai alamat atau URI pembayaran yang didukung (alamat polos, ethereum:, bitcoin:, solana:, tron:). Periksa lagi sumber QR-nya.',
+      );
+      return;
+    }
+    setError('');
+    applyParsedQr(parsed);
+  };
+
+  const scanQr = async () => {
+    setBusy('scan'); setError('');
+    try {
+      const res = await bridge.scanQr();
+      if (res.cancelled) return;
+      if (res.error || !res.text) {
+        setError(res.error || 'QR tidak terbaca. Coba lagi atau tempel teks QR manual.');
+        return;
+      }
+      applyQrText(res.text);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy('');
+    }
   };
 
   const runPreview = async () => {
     if (!selected) return;
     setBusy('preview'); setError(''); setResult(null);
+    try {
+      // Cek ulang penerima tepat sebelum pratinjau (anti-poisoning).
+      const check = await bridge.checkRecipient(to.trim(), selected.network_id)
+        .catch(() => recipientCheck);
+      if (check) setRecipientCheck(check);
+      if (check && !check.valid) {
+        setError('Alamat tujuan tidak valid untuk jaringan ini. Periksa lagi alamatnya.');
+        return;
+      }
+      if (check?.poisoning_warning && !poisonAck) {
+        setError(
+          'Peringatan address poisoning di bawah harus kamu baca dan centang pengakuannya sebelum pratinjau dibuat.',
+        );
+        return;
+      }
+    } finally {
+      setBusy('');
+    }
+    setBusy('preview');
     try {
       const res = await bridge.sendPreview({
         network_id: selected.network_id,
@@ -2025,7 +2335,34 @@ function SendPage({
       setResult(res);
       setPassword('');
       setConfirmed(false);
+      setContactSaved('');
+      notifyUser(
+        `Kirim ${selected.symbol} terkirim`,
+        `${amount.trim()} ${selected.symbol} dikirim ke ${shortAddr(to.trim(), 8, 6)} di ${selected.network_name}.`,
+      );
+      watchTxStatus(res.tx_hash, `Kirim ${selected.symbol}`);
       onExecuted();
+    } catch (e) {
+      setError(errText(e));
+      notifyUser(`Kirim ${selected.symbol} gagal`, errText(e));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const saveAsContact = async () => {
+    if (!selected) return;
+    setBusy('save-contact'); setError('');
+    try {
+      await bridge.addContact({
+        name: saveContactName.trim(),
+        address: to.trim(),
+        network: selected.network_id,
+      });
+      const res = await bridge.listContacts().catch(() => null);
+      if (res) setContacts(res.contacts);
+      setContactSaved(`Alamat tersimpan sebagai kontak "${saveContactName.trim()}".`);
+      setSaveContactName('');
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -2077,6 +2414,75 @@ function SendPage({
                 : ' Aset native jaringan ini.'}
             </p>
           ) : null}
+          <div className="btn-row">
+            <button type="button" className="btn ghost" disabled={!!busy}
+              onClick={() => void scanQr()}>
+              <Icon d={ICONS.qr} />
+              {busy === 'scan' ? 'Membuka kamera…' : 'Scan QR Pembayaran'}
+            </button>
+            <button type="button" className="btn ghost" disabled={!!busy}
+              onClick={() => setShowPasteQr((v) => !v)}>
+              Tempel Teks QR/URI
+            </button>
+          </div>
+          {showPasteQr ? (
+            <div className="paste-box">
+              <label className="field">
+                <span>Tempel alamat atau URI pembayaran (ethereum:/bitcoin:/solana:/tron:)</span>
+                <textarea rows={3} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                  value={pasteQr} onChange={(e) => setPasteQr(e.target.value)}
+                  placeholder="ethereum:0x…@56?value=… atau alamat polos" />
+              </label>
+              <button type="button" className="btn primary block" disabled={!pasteQr.trim()}
+                onClick={() => { applyQrText(pasteQr.trim()); setPasteQr(''); setShowPasteQr(false); }}>
+                Isi dari Teks Ini
+              </button>
+            </div>
+          ) : null}
+          {qrWarnings.length > 0 ? (
+            <div className="warn-box" role="alert">
+              <Icon d={ICONS.alert} />
+              <div>
+                {qrWarnings.map((w, i) => <p key={i} className="qr-warning-line">{w}</p>)}
+                {qrTokenOption ? (
+                  <button type="button" className="btn small primary"
+                    onClick={() => {
+                      setSelectedKey(qrTokenOption.key);
+                      setQrTokenOption(null);
+                      invalidate();
+                    }}>
+                    Pilih Aset {qrTokenOption.symbol} ({qrTokenOption.network_name})
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+          {contacts.length > 0 ? (
+            <label className="field">
+              <span>Pilih dari buku alamat</span>
+              <select
+                value=""
+                onChange={(e) => {
+                  const c = contacts.find((x) => String(x.id) === e.target.value);
+                  if (!c) return;
+                  setTo(c.address);
+                  setQrWarnings(
+                    selected && c.network !== selected.network_id
+                      ? [`Kontak "${c.name}" tercatat untuk jaringan ${networkLabel(c.network)}, tetapi aset terpilih di ${selected.network_name}. Aset tidak diganti otomatis — periksa jaringannya.`]
+                      : [],
+                  );
+                  invalidate();
+                }}
+              >
+                <option value="">— pilih kontak —</option>
+                {contacts.map((c) => (
+                  <option key={String(c.id)} value={String(c.id)}>
+                    {c.name} · {networkLabel(c.network)} · {shortAddr(c.address, 8, 6)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label className="field">
             <span>Alamat tujuan</span>
             <input type="text" autoCapitalize="none" autoCorrect="off" spellCheck={false}
@@ -2084,6 +2490,42 @@ function SendPage({
               onChange={(e) => { setTo(e.target.value); invalidate(); }}
               placeholder="Alamat penerima di jaringan yang sama" />
           </label>
+          {recipientCheck && to.trim().length >= 8 ? (
+            poisoningText ? (
+              <div className="danger-box" role="alert">
+                <div className="danger-box-title">
+                  <Icon d={ICONS.alert} /> PERINGATAN ADDRESS POISONING
+                </div>
+                <p>{poisoningText}</p>
+                <p className="mono break small-text">Alamat tujuan: {to.trim()}</p>
+                <p>
+                  Bandingkan SELURUH karakter alamat ini dengan alamat asli dari
+                  sumber tepercaya (bukan dari riwayat transaksi). Bila ragu,
+                  batalkan dan pilih alamat dari buku alamatmu.
+                </p>
+                <label className="check-row">
+                  <input type="checkbox" checked={poisonAck}
+                    onChange={(e) => setPoisonAck(e.target.checked)} />
+                  <span>
+                    Saya sudah membandingkan seluruh alamat ini dengan sumber
+                    tepercaya dan yakin ini alamat yang benar.
+                  </span>
+                </label>
+              </div>
+            ) : recipientCheck.known_contact ? (
+              <p className="ok-text">
+                Alamat ini cocok dengan kontak "{contactName(recipientCheck.known_contact)}"
+                di buku alamatmu.
+              </p>
+            ) : !recipientCheck.valid ? (
+              <p className="error">Alamat ini tidak valid untuk jaringan {selected?.network_name}.</p>
+            ) : (
+              <p className="muted small-text">
+                Alamat valid untuk jaringan ini dan tidak mirip kontak tersimpan.
+                Tetap periksa seluruh karakternya.
+              </p>
+            )
+          ) : null}
           <label className="field">
             <span>Jumlah{selected ? ` (${selected.symbol})` : ''}</span>
             <input type="text" inputMode="decimal" autoCapitalize="none" autoCorrect="off"
@@ -2101,7 +2543,11 @@ function SendPage({
           </Warning>
           {error ? <p className="error">{error}</p> : null}
           <button type="button" className="btn primary block"
-            disabled={!!busy || !selected || !to.trim() || !amountValid}
+            disabled={
+              !!busy || !selected || !to.trim() || !amountValid ||
+              (!!poisoningText && !poisonAck) ||
+              (recipientCheck !== null && !recipientCheck.valid)
+            }
             onClick={() => void runPreview()}>
             {busy === 'preview' ? 'Membuat pratinjau…' : 'Pratinjau Transaksi'}
           </button>
@@ -2157,6 +2603,29 @@ function SendPage({
           <p className="muted small-text">
             Status akhir mengikuti konfirmasi jaringan; pantau di Riwayat.
           </p>
+          {contactSaved ? (
+            <p className="ok-text">{contactSaved}</p>
+          ) : recipientCheck?.known_contact ? null : (
+            <div className="inspect-box">
+              <h4 className="subhead">Simpan Alamat Ini sebagai Kontak?</h4>
+              <p className="muted small-text">
+                Kontak tersimpan membantu mendeteksi address poisoning pada
+                kiriman berikutnya ke alamat yang mirip.
+              </p>
+              <label className="field">
+                <span>Nama kontak</span>
+                <input type="text" value={saveContactName}
+                  onChange={(e) => setSaveContactName(e.target.value)}
+                  placeholder="mis. Dompet teman" />
+              </label>
+              <button type="button" className="btn ghost block"
+                disabled={!!busy || !saveContactName.trim()}
+                onClick={() => void saveAsContact()}>
+                <Icon d={ICONS.book} />
+                {busy === 'save-contact' ? 'Menyimpan…' : 'Simpan ke Buku Alamat'}
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
     </div>
@@ -2262,9 +2731,15 @@ function SwapPage({ onExecuted }: { onExecuted: () => void }) {
       setResult(res);
       setPassword('');
       setConfirmed(false);
+      notifyUser(
+        'Swap terkirim',
+        `Swap ke ${quote?.symbol_out ?? 'token tujuan'} di ${net.label} terkirim ke jaringan.`,
+      );
+      watchTxStatus(res.tx_hash, 'Swap');
       onExecuted();
     } catch (e) {
       setError(errText(e));
+      notifyUser('Swap gagal', errText(e));
     } finally {
       setBusy('');
     }
@@ -2789,6 +3264,18 @@ function Settings({
   onSettingsChange,
   onTestnetsChanged,
   onLock,
+  wallets,
+  activeWalletId,
+  onSwitchWallet,
+  onWalletChanged,
+  onBackupImported,
+  wcProjectId,
+  wcStatus,
+  wcError,
+  wcSessions,
+  onSaveWcProjectId,
+  onWcPair,
+  onWcDisconnect,
 }: {
   settings: WalletSettings | null;
   relayUrl: string;
@@ -2796,6 +3283,18 @@ function Settings({
   onSettingsChange: (patch: Partial<WalletSettings>) => void;
   onTestnetsChanged: () => Promise<void>;
   onLock: () => void;
+  wallets: WalletInfo[];
+  activeWalletId: string | number | null;
+  onSwitchWallet: (wallet: WalletInfo, password: string) => Promise<void>;
+  onWalletChanged: () => Promise<void>;
+  onBackupImported: () => Promise<void>;
+  wcProjectId: string;
+  wcStatus: WcStatus;
+  wcError: string;
+  wcSessions: WcSessionInfo[];
+  onSaveWcProjectId: (id: string) => Promise<void>;
+  onWcPair: (uri: string) => Promise<void>;
+  onWcDisconnect: (topic: string) => Promise<void>;
 }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -2968,6 +3467,20 @@ function Settings({
         {msg ? <p className="ok-text">{msg}</p> : null}
       </div>
 
+      <WalletManager
+        wallets={wallets}
+        activeWalletId={activeWalletId}
+        onSwitch={onSwitchWallet}
+        onChanged={onWalletChanged}
+        renderAddWallet={(onDone) => <Onboarding onDone={onDone} />}
+      />
+
+      <NotificationsSection
+        settings={settings}
+        relayUrl={relayUrl}
+        onSettingsChange={onSettingsChange}
+      />
+
       <div className="card">
         <h2>Jaringan</h2>
         <label className="check-row toggle-row">
@@ -3021,6 +3534,20 @@ function Settings({
         </p>
       </div>
 
+      <ContactsSection />
+
+      <BackupSection onImported={onBackupImported} />
+
+      <WalletConnectSection
+        projectId={wcProjectId}
+        onSaveProjectId={onSaveWcProjectId}
+        status={wcStatus}
+        statusError={wcError}
+        sessions={wcSessions}
+        onPair={onWcPair}
+        onDisconnect={onWcDisconnect}
+      />
+
       <div className="card">
         <h2>Relay MCP</h2>
         <RelayUrlForm
@@ -3049,8 +3576,10 @@ function Settings({
         </div>
         <p className="muted">
           Dompet kripto non-custodial multi-chain: saldo on-chain nyata, kirim dan
-          swap dengan konfirmasi manual, token kustom dengan metadata dan inspector
-          on-chain, serta AI Assistant read-only lewat relay MCP. Kunci privat dan
+          swap dengan konfirmasi manual, multi-wallet, buku alamat anti-poisoning,
+          approval manager, token SPL/TRC-20, backup terenkripsi, WalletConnect,
+          token kustom dengan metadata dan inspector on-chain, serta AI Assistant
+          read-only lewat relay MCP. Kunci privat dan
           frasa pemulihan tidak pernah meninggalkan perangkat; tidak ada server yang
           menyimpan aset atau kunci milikmu.
         </p>

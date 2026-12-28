@@ -36,6 +36,31 @@ Cloudflare Workers untuk Muse AI.
   tools read-only + draft transaksi. AI tidak bisa signing, mengirim,
   atau mengakses private key/mnemonic.
 
+## v1.1.0 (semua fitur, 2026-12-29)
+
+- Scan QR alamat tujuan (ML Kit terbundel, offline) + parse URI
+  pembayaran `ethereum:`/`bitcoin:`/`solana:`/`tron:`, buku alamat
+  SQLite, peringatan address poisoning.
+- Approval manager: approval tercatat aplikasi + cek router DEX
+  dikenal, allowance on-chain, cabut approval dengan konfirmasi
+  password. Bukan daftar lengkap semua approval on-chain.
+- Multi-wallet: beberapa wallet terpisah, masing-masing vault
+  terenkripsi sendiri; wallet lama hasil migrasi otomatis jadi
+  wallet pertama tanpa kehilangan data.
+- Notifikasi transaksi lokal + foreground service opsional yang
+  menjaga relay MCP tetap hidup di latar belakang (batas HyperOS
+  dan Android 15 berlaku, bukan push server).
+- Grafik harga 24j/7h (CoinGecko, cache) + riwayat nilai
+  portofolio dari snapshot lokal.
+- WalletConnect v2: pairing scan/tempel URI, proposal dan request
+  selalu pratinjau + konfirmasi password, tidak pernah auto-sign.
+  Project ID bawaan tersedia dan bisa diganti di Pengaturan.
+- Token Solana SPL dan TRON TRC-20: daftar, saldo, terima, kirim
+  dengan pratinjau biaya (rent ATA / energy).
+- Backup `.nexorabackup` terenkripsi password (Argon2id +
+  AES-256-GCM), ekspor/impor dengan pratinjau isi; tidak ada
+  mnemonic/private key plaintext di file.
+
 ## v1.0.2 (masukan Astr 2026-12-29)
 
 - Konfirmasi backup wallet baru tanpa mengetik: kata frasa ditampilkan

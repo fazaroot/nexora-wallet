@@ -18,9 +18,19 @@ import okhttp3.WebSocketListener;
  * mendaftarkan hash token MCP, dan meneruskan request JSON-RPC
  * ke Rust (nativeCommand mcp_handle). Token plaintext dan payload
  * tidak pernah di-log.
+ *
+ * Reconnect otomatis dengan backoff selama wantConnected. Callback
+ * dari socket lama (sudah diganti/ditutup) diabaikan berdasarkan
+ * identitas socket + generation, supaya tidak ada socket duplikat
+ * atau reconnect berlipat saat start/stop cepat atau jaringan flap.
  */
 public final class RelayClient {
     private static RelayClient instance;
+
+    /** Dipakai RelayService untuk memperbarui teks notifikasi persisten. */
+    public interface StatusListener {
+        void onRelayStatusChanged(boolean connected);
+    }
 
     private final Context context;
     private final OkHttpClient client;
@@ -29,7 +39,10 @@ public final class RelayClient {
     private volatile boolean wantConnected = false;
     private volatile boolean connected = false;
     private volatile String lastError = "";
+    private volatile StatusListener statusListener;
     private int reconnectAttempt = 0;
+    private boolean reconnectScheduled = false;
+    private int generation = 0;
     private Thread pingThread;
 
     private RelayClient(Context context) {
@@ -46,21 +59,43 @@ public final class RelayClient {
         return instance;
     }
 
+    public void setStatusListener(StatusListener listener) {
+        statusListener = listener;
+    }
+
     public synchronized void start(String url) {
+        if (wantConnected && url != null && url.equals(relayUrl) && socket != null) {
+            // Sudah terhubung / sedang menyambung ke URL yang sama:
+            // jangan buat socket kedua (mis. relayStart lalu
+            // setBackgroundService dengan URL sama).
+            return;
+        }
         relayUrl = url;
         wantConnected = true;
         reconnectAttempt = 0;
-        connect();
+        generation++;
+        if (socket != null) {
+            socket.close(1000, "diganti koneksi baru");
+            socket = null;
+        }
+        boolean wasConnected = connected;
+        connected = false;
+        stopPing();
+        connectLocked();
+        if (wasConnected) notifyStatus(false);
     }
 
     public synchronized void stop() {
         wantConnected = false;
+        generation++;
+        boolean wasConnected = connected;
         connected = false;
         if (socket != null) {
             socket.close(1000, "ditutup pengguna");
             socket = null;
         }
         stopPing();
+        if (wasConnected) notifyStatus(false);
     }
 
     public boolean isConnected() {
@@ -69,6 +104,18 @@ public final class RelayClient {
 
     public String lastError() {
         return lastError;
+    }
+
+    private void notifyStatus(boolean nowConnected) {
+        StatusListener listener = statusListener;
+        if (listener != null) {
+            try {
+                listener.onRelayStatusChanged(nowConnected);
+            } catch (Exception ignored) {
+                // Listener (notifikasi service) tidak boleh
+                // mengganggu koneksi relay.
+            }
+        }
     }
 
     /** Ubah URL relay https://host/mcp menjadi wss://host/relay/connect. */
@@ -86,18 +133,33 @@ public final class RelayClient {
         return (secure ? "wss://" : "ws://") + host + "/relay/connect";
     }
 
-    private void connect() {
+    /** Pemanggil wajib memegang lock RelayClient.this. */
+    private void connectLocked() {
         if (!wantConnected || relayUrl == null) return;
-        String wsUrl = toWebSocketUrl(relayUrl);
-        Request request = new Request.Builder().url(wsUrl).build();
+        final String wsUrl = toWebSocketUrl(relayUrl);
+        final Request request;
+        try {
+            request = new Request.Builder().url(wsUrl).build();
+        } catch (IllegalArgumentException e) {
+            lastError = "URL relay tidak valid: " + relayUrl;
+            scheduleReconnectLocked();
+            return;
+        }
         socket = client.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(WebSocket webSocket, Response response) {
-                connected = true;
-                lastError = "";
-                reconnectAttempt = 0;
+                synchronized (RelayClient.this) {
+                    if (webSocket != socket || !wantConnected) {
+                        webSocket.close(1000, "socket lama");
+                        return;
+                    }
+                    connected = true;
+                    lastError = "";
+                    reconnectAttempt = 0;
+                }
                 registerHashes(webSocket);
                 startPing(webSocket);
+                notifyStatus(true);
             }
 
             @Override
@@ -107,20 +169,30 @@ public final class RelayClient {
 
             @Override
             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-                connected = false;
-                lastError = "Koneksi relay gagal: " + t.getMessage();
-                scheduleReconnect();
+                onSocketDown(webSocket, "Koneksi relay gagal: " + t.getMessage());
             }
 
             @Override
             public void onClosed(WebSocket webSocket, int code, String reason) {
-                connected = false;
-                if (wantConnected) {
-                    lastError = "Relay terputus (" + code + ")";
-                    scheduleReconnect();
-                }
+                onSocketDown(webSocket, "Relay terputus (" + code + ")");
             }
         });
+    }
+
+    private void onSocketDown(WebSocket webSocket, String error) {
+        boolean notify;
+        synchronized (this) {
+            if (webSocket != socket) return; // socket lama, abaikan
+            socket = null;
+            notify = connected;
+            connected = false;
+            stopPing();
+            if (wantConnected) {
+                lastError = error;
+                scheduleReconnectLocked();
+            }
+        }
+        if (notify) notifyStatus(false);
     }
 
     private void registerHashes(WebSocket webSocket) {
@@ -187,14 +259,15 @@ public final class RelayClient {
 
     private synchronized void startPing(WebSocket webSocket) {
         stopPing();
+        final int pingGeneration = generation;
         pingThread = new Thread(() -> {
-            while (wantConnected && connected) {
+            while (wantConnected && connected && pingGeneration == generation) {
                 try {
                     Thread.sleep(25_000);
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (wantConnected && connected) {
+                if (wantConnected && connected && pingGeneration == generation) {
                     webSocket.send("{\"type\":\"ping\"}");
                 }
             }
@@ -210,20 +283,32 @@ public final class RelayClient {
         }
     }
 
-    private void scheduleReconnect() {
-        if (!wantConnected) return;
-        stopPing();
+    /** Pemanggil wajib memegang lock RelayClient.this. */
+    private void scheduleReconnectLocked() {
+        if (!wantConnected || reconnectScheduled) return;
+        reconnectScheduled = true;
         reconnectAttempt++;
-        long delayMs = Math.min(60_000L, 2_000L << Math.min(reconnectAttempt, 5));
-        new Thread(() -> {
+        final long delayMs = Math.min(60_000L, 2_000L << Math.min(reconnectAttempt, 5));
+        final int reconnectGeneration = generation;
+        Thread thread = new Thread(() -> {
             try {
                 Thread.sleep(delayMs);
             } catch (InterruptedException ignored) {
+                synchronized (RelayClient.this) {
+                    reconnectScheduled = false;
+                }
                 return;
             }
             synchronized (RelayClient.this) {
-                if (wantConnected && !connected) connect();
+                reconnectScheduled = false;
+                // Batal bila stop/start terjadi selama menunggu.
+                if (reconnectGeneration == generation
+                        && wantConnected && !connected && socket == null) {
+                    connectLocked();
+                }
             }
-        }, "nexora-relay-reconnect").start();
+        }, "nexora-relay-reconnect");
+        thread.setDaemon(true);
+        thread.start();
     }
 }

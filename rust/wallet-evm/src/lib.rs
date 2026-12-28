@@ -3,6 +3,7 @@
 //! checksum EIP-55. Signing/gas/history Phase 2-3.
 
 pub mod abi;
+pub mod eip712;
 pub mod tx;
 
 pub use alloy_primitives::U256;
@@ -136,5 +137,78 @@ mod tests {
         ] {
             assert_eq!(validate_evm_address(addr).unwrap(), addr);
         }
+    }
+}
+
+/// Keccak-256 (dipakai EIP-191/EIP-712).
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    Keccak256::digest(data).into()
+}
+
+/// Tandatangani hash 32 byte dengan kunci EVM wallet; signature
+/// 65 byte r||s||v (v = 27 + recovery id), format WalletConnect.
+pub fn sign_hash(seed: &[u8; 64], hash: &[u8; 32]) -> WalletResult<([u8; 65], String)> {
+    let key = wallet_crypto::derive_secp256k1(seed, DERIVATION_PATH)?;
+    let (signature, recovery_id) = key
+        .sign_prehash_recoverable(hash)
+        .map_err(|e| WalletError::Crypto(format!("signing EVM gagal: {e}")))?;
+    let mut out = [0u8; 65];
+    out[..64].copy_from_slice(&signature.to_bytes());
+    out[64] = 27 + recovery_id.to_byte();
+    Ok((out, address_from_seed(seed)?))
+}
+
+/// Hash EIP-191 `personal_sign`: prefix + panjang desimal + pesan.
+pub fn personal_sign_hash(message: &[u8]) -> [u8; 32] {
+    let mut data = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
+    data.extend_from_slice(message);
+    keccak256(&data)
+}
+
+/// `personal_sign` WalletConnect: kembalikan (signature 0x.., alamat).
+pub fn personal_sign(seed: &[u8; 64], message: &[u8]) -> WalletResult<(String, String)> {
+    let hash = personal_sign_hash(message);
+    let (signature, address) = sign_hash(seed, &hash)?;
+    Ok((format!("0x{}", hex::encode(signature)), address))
+}
+
+#[cfg(test)]
+mod sign_tests {
+    use super::*;
+
+    const TEST_MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[test]
+    fn personal_sign_recovers_wallet_address() {
+        let seed = wallet_crypto::mnemonic_to_seed(TEST_MNEMONIC).unwrap();
+        let (signature, address) = personal_sign(&seed, b"halo nexora").unwrap();
+        assert_eq!(address, "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
+        let bytes = hex::decode(signature.strip_prefix("0x").unwrap()).unwrap();
+        assert_eq!(bytes.len(), 65);
+        assert!(bytes[64] == 27 || bytes[64] == 28);
+        // Recovery dari hash EIP-191 menghasilkan kunci wallet yang sama.
+        let hash = personal_sign_hash(b"halo nexora");
+        let sig = k256::ecdsa::Signature::from_slice(&bytes[..64]).unwrap();
+        let recid = k256::ecdsa::RecoveryId::from_byte(bytes[64] - 27).unwrap();
+        let recovered =
+            k256::ecdsa::VerifyingKey::recover_from_prehash(&hash, &sig, recid).unwrap();
+        let key = wallet_crypto::derive_secp256k1(&seed, DERIVATION_PATH).unwrap();
+        assert_eq!(recovered, *key.verifying_key());
+        // Pesan berbeda -> signature berbeda.
+        let (other, _) = personal_sign(&seed, b"halo lain").unwrap();
+        assert_ne!(signature, other);
+    }
+
+    #[test]
+    fn personal_sign_hash_prefix_exact() {
+        // Prefix EIP-191 persis: \x19 + "Ethereum Signed Message:\n" + len.
+        let manual = keccak256(b"\x19Ethereum Signed Message:\n5hello");
+        assert_eq!(personal_sign_hash(b"hello"), manual);
+        // Panjang multi-digit.
+        let msg = vec![b'a'; 123];
+        let mut data = b"\x19Ethereum Signed Message:\n123".to_vec();
+        data.extend_from_slice(&msg);
+        assert_eq!(personal_sign_hash(&msg), keccak256(&data));
     }
 }

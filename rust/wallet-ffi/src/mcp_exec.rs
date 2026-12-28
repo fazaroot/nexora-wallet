@@ -122,6 +122,14 @@ fn call_tool(app: &App, id: &Value, tool: &str, arguments: &Value) -> Value {
     }
 }
 
+fn wallet_identity(app: &App) -> (Option<i64>, Option<String>) {
+    let wallet_id = app.session_wallet_id().ok();
+    let wallet_name = wallet_id
+        .and_then(|id| app.storage.wallet_by_id(id).ok().flatten())
+        .map(|w| w.name);
+    (wallet_id, wallet_name)
+}
+
 fn execute_tool(
     app: &App,
     tool: &str,
@@ -132,13 +140,20 @@ fn execute_tool(
         "wallet.get_transactions" => ops::get_history(app, false),
         "wallet.get_address" => {
             let seed = app.session_seed()?;
+            let (wallet_id, wallet_name) = wallet_identity(app);
             if let Some(network_id) = arguments.get("network_id").and_then(|v| v.as_str()) {
                 Ok(json!({
+                    "wallet_id": wallet_id,
+                    "wallet_name": wallet_name,
                     "network_id": network_id,
                     "address": app.address_for_network(&seed, network_id)?,
                 }))
             } else {
-                Ok(json!({ "addresses": app.addresses_for_seed(&seed)? }))
+                Ok(json!({
+                    "wallet_id": wallet_id,
+                    "wallet_name": wallet_name,
+                    "addresses": app.addresses_for_seed(&seed)?,
+                }))
             }
         }
         "token.inspect" | "token.verify_contract" => {
@@ -162,13 +177,16 @@ fn execute_tool(
                 .ok_or_else(|| {
                     wallet_core::WalletError::InvalidInput("tx_hash wajib ada".into())
                 })?;
+            let (wallet_id, wallet_name) = wallet_identity(app);
             let found = app
                 .storage
-                .list_transactions(200)?
+                .list_transactions(app.session_wallet_id()?, 200)?
                 .into_iter()
                 .find(|tx| tx.tx_hash.eq_ignore_ascii_case(tx_hash));
             match found {
                 Some(tx) => Ok(json!({
+                    "wallet_id": wallet_id,
+                    "wallet_name": wallet_name,
                     "found": true,
                     "network_id": tx.network,
                     "tx_hash": tx.tx_hash,
@@ -182,6 +200,8 @@ fn execute_tool(
                     ),
                 })),
                 None => Ok(json!({
+                    "wallet_id": wallet_id,
+                    "wallet_name": wallet_name,
                     "found": false,
                     "explanation": "Transaksi tidak ada di riwayat lokal aplikasi; periksa block explorer jaringan terkait.",
                 })),
@@ -216,7 +236,9 @@ fn execute_tool(
                     "amount draft harus angka positif".into(),
                 ));
             }
+            let (wallet_id, wallet_name) = wallet_identity(app);
             let draft_id = app.storage.insert_draft(
+                app.session_wallet_id()?,
                 network_id,
                 to,
                 amount,
@@ -225,6 +247,8 @@ fn execute_tool(
                 &net::now_iso(),
             )?;
             Ok(json!({
+                "wallet_id": wallet_id,
+                "wallet_name": wallet_name,
                 "draft_id": draft_id,
                 "status": "draft",
                 "note": "Draft tersimpan di aplikasi untuk ditinjau manual. Tidak ada transaksi yang ditandatangani atau dikirim.",

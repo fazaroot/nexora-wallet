@@ -7,12 +7,23 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 // Method plugin tambahan (Kotlin): relayStart/relayStop/relayStatus,
 // biometricStatus/biometricEnable/biometricUnlock/biometricDisable.
 
+export interface WalletInfo {
+  id: string | number;
+  name: string;
+  active: boolean;
+  created_at: string;
+}
+
 export interface WalletStatus {
   vault_exists: boolean;
   locked: boolean;
   relay_url: string;
   auto_lock_minutes: number;
   version: string;
+  // v1.1.0 multi-wallet
+  wallets?: WalletInfo[];
+  active_wallet_id?: string | number | null;
+  active_wallet_name?: string | null;
 }
 
 export interface Address {
@@ -54,6 +65,86 @@ export interface WalletSettings {
   auto_lock_minutes: number;
   rpc_urls: Record<string, string>;
   testnets_enabled: boolean;
+  // v1.1.0
+  notifications_enabled?: boolean;
+  background_service_enabled?: boolean;
+  wc_project_id?: string;
+}
+
+export interface Contact {
+  id: string | number;
+  name: string;
+  address: string;
+  network: string;
+  note: string;
+  created_at: string;
+}
+
+export interface RecipientCheck {
+  valid: boolean;
+  // Rust bisa mengirim boolean atau teks peringatan; UI menangani keduanya.
+  poisoning_warning: boolean | string | null;
+  similar_contact: Contact | string | null;
+  known_contact: Contact | string | null;
+}
+
+export interface Approval {
+  id: string | number;
+  network_id: string;
+  network_name: string;
+  token: string;
+  token_symbol: string;
+  spender: string;
+  spender_label: string;
+  allowance_raw: string;
+  allowance_display: string;
+  unlimited: boolean;
+  source: string;
+  error: string | null;
+}
+
+export interface PricePoint { t: string | number; price: number }
+export interface PortfolioPoint { t: string | number; total_usd: number }
+
+export interface SplToken {
+  mint: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  balance_raw: string | null;
+  balance_display: string | null;
+  token_account: string | null;
+  error: string | null;
+}
+
+export interface Trc20Token {
+  contract: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  balance_raw: string | null;
+  balance_display: string | null;
+  error: string | null;
+}
+
+/** Pratinjau generik SPL/TRC-20/revoke: field inti sama seperti SendPreview,
+ *  field ekstra (rent ATA, energy, dll.) dibaca defensif oleh UI. */
+export interface GenericPreview {
+  network_id?: string;
+  network_name?: string;
+  symbol?: string;
+  from?: string;
+  to?: string;
+  amount_display?: string;
+  fee_display?: string;
+  total_display?: string;
+  warnings?: string[];
+  [key: string]: unknown;
+}
+
+export interface BackupPreview {
+  wallets: { name: string; created_at: string }[];
+  counts: Record<string, number>;
 }
 
 export interface PortfolioAsset {
@@ -168,6 +259,14 @@ export interface BiometricStatus {
 
 interface NexoraWalletPlugin {
   command(options: { payload: string }): Promise<{ reply: string }>;
+  // v1.1.0 native
+  scanQr(): Promise<{ text?: string; cancelled?: boolean; error?: string }>;
+  notify(options: { title: string; body: string; id?: number }): Promise<{ ok: boolean }>;
+  requestNotificationPermission(): Promise<{ granted: boolean }>;
+  setBackgroundService(options: { enabled: boolean; relayUrl: string }): Promise<{ ok: boolean; error?: string }>;
+  backgroundStatus(): Promise<{ running: boolean; relayConnected: boolean }>;
+  saveBackupFile(options: { filename: string; contentBase64: string }): Promise<{ ok: boolean; error?: string }>;
+  pickBackupFile(): Promise<{ filename?: string; contentBase64?: string; cancelled?: boolean; error?: string }>;
   relayStart(options: { url: string }): Promise<{ ok: boolean; error?: string }>;
   relayStop(): Promise<{ ok: boolean; error?: string }>;
   relayStatus(): Promise<RelayStatus>;
@@ -215,17 +314,26 @@ function requireNative(): void {
 export const bridge = {
   status: () => command<WalletStatus>('status'),
 
-  createWallet: (password: string, wordCount: 12 | 24) =>
-    command<{ mnemonic: string; addresses: Address[] }>('create_wallet', {
+  /** Akses command Rust generik persis kontrak (cmd + args). */
+  command,
+
+  createWallet: (password: string, wordCount: 12 | 24, name?: string) =>
+    command<{ mnemonic: string; addresses: Address[]; wallet_id?: string | number; wallets?: WalletInfo[] }>(
+      'create_wallet',
+      { password, word_count: wordCount, ...(name ? { name } : {}) },
+    ),
+
+  importWallet: (mnemonic: string, password: string, name?: string) =>
+    command<{ addresses: Address[]; wallet_id?: string | number; wallets?: WalletInfo[] }>(
+      'import_wallet',
+      { mnemonic, password, ...(name ? { name } : {}) },
+    ),
+
+  unlock: (password: string, walletId?: string | number) =>
+    command<{ addresses: Address[] }>('unlock', {
       password,
-      word_count: wordCount,
+      ...(walletId !== undefined ? { wallet_id: walletId } : {}),
     }),
-
-  importWallet: (mnemonic: string, password: string) =>
-    command<{ addresses: Address[] }>('import_wallet', { mnemonic, password }),
-
-  unlock: (password: string) =>
-    command<{ addresses: Address[] }>('unlock', { password }),
 
   lock: () => command<Record<string, never>>('lock'),
 
@@ -325,6 +433,89 @@ export const bridge = {
 
   mcpStatus: () => command<{ request_log: McpLogEntry[] }>('mcp_status'),
 
+  // --- v1.1.0: multi-wallet ---
+  listWallets: () =>
+    command<{ wallets: WalletInfo[]; active_wallet_id?: string | number | null }>('list_wallets'),
+  switchWallet: (walletId: string | number, password: string) =>
+    command<{ addresses: Address[]; wallets?: WalletInfo[] }>('switch_wallet', {
+      wallet_id: walletId, password,
+    }),
+  renameWallet: (id: string | number, name: string) =>
+    command<{ wallets?: WalletInfo[] }>('rename_wallet', { id, name }),
+  deleteWallet: (id: string | number, password: string) =>
+    command<{ wallets?: WalletInfo[]; addresses?: Address[] }>('delete_wallet', { id, password }),
+
+  // --- v1.1.0: buku alamat ---
+  listContacts: () => command<{ contacts: Contact[] }>('list_contacts'),
+  addContact: (args: { name: string; address: string; network: string; note?: string }) =>
+    command<{ contact?: Contact; contacts?: Contact[] }>('add_contact', { ...args }),
+  updateContact: (args: { id: string | number; name: string; address: string; network: string; note?: string }) =>
+    command<{ contact?: Contact; contacts?: Contact[] }>('update_contact', { ...args }),
+  deleteContact: (id: string | number) =>
+    command<{ contacts?: Contact[] }>('delete_contact', { id }),
+  checkRecipient: (address: string, network: string) =>
+    command<RecipientCheck>('check_recipient', { address, network }),
+
+  // --- v1.1.0: approval manager ---
+  listApprovals: () => command<{ approvals: Approval[] }>('list_approvals'),
+  checkApproval: (networkId: string, token: string, spender: string) =>
+    command<{ approval: Approval }>('check_approval', {
+      network_id: networkId, token, spender,
+    }),
+  revokePreview: (networkId: string, token: string, spender: string) =>
+    command<GenericPreview>('revoke_preview', { network_id: networkId, token, spender }),
+  revokeExecute: (networkId: string, token: string, spender: string, password: string) =>
+    command<SendResult>('revoke_execute', {
+      network_id: networkId, token, spender, password,
+    }),
+
+  // --- v1.1.0: grafik ---
+  priceHistory: (symbol: string, days: number) =>
+    command<{ points: PricePoint[]; source: string }>('price_history', { symbol, days }),
+  portfolioHistory: () =>
+    command<{ points: PortfolioPoint[] }>('portfolio_history'),
+
+  // --- v1.1.0: SPL & TRC-20 ---
+  splTokens: () => command<{ tokens: SplToken[] }>('spl_tokens'),
+  splSendPreview: (mint: string, to: string, amount: string) =>
+    command<GenericPreview>('spl_send_preview', { mint, to, amount }),
+  splSendExecute: (mint: string, to: string, amount: string, password: string) =>
+    command<SendResult>('spl_send_execute', { mint, to, amount, password }),
+  trc20Tokens: () => command<{ tokens: Trc20Token[] }>('trc20_tokens'),
+  trc20SendPreview: (contract: string, to: string, amount: string) =>
+    command<GenericPreview>('trc20_send_preview', { contract, to, amount }),
+  trc20SendExecute: (contract: string, to: string, amount: string, password: string) =>
+    command<SendResult>('trc20_send_execute', { contract, to, amount, password }),
+
+  // --- v1.1.0: backup terenkripsi ---
+  backupExport: (password: string) =>
+    command<{ filename: string; content_base64: string }>('backup_export', { password }),
+  backupPreview: (contentBase64: string, password: string) =>
+    command<BackupPreview>('backup_preview', { content_base64: contentBase64, password }),
+  backupImport: (contentBase64: string, password: string, mode: 'add' | 'replace') =>
+    command<{ wallets?: WalletInfo[]; addresses?: Address[] }>('backup_import', {
+      content_base64: contentBase64, password, mode,
+    }),
+
+  // --- v1.1.0: WalletConnect signing (selalu konfirmasi password di UI) ---
+  wcPersonalSign: (message: string, password: string) =>
+    command<{ signature: string; address: string }>('wc_personal_sign', { message, password }),
+  wcSignTypedData: (typedDataJson: string, password: string) =>
+    command<{ signature: string; address?: string }>('wc_sign_typed_data', {
+      typed_data_json: typedDataJson, password,
+    }),
+  wcSendTransaction: (args: {
+    network_id: string; to: string; value_wei: string; data: string; password: string;
+  }) => command<SendResult>('wc_send_transaction', { ...args }),
+
+  // --- v1.1.0: pengaturan notifikasi/background/WC ---
+  setNotifications: (enabled: boolean) =>
+    command<Record<string, never>>('set_notifications', { enabled }),
+  setBackgroundServiceSetting: (enabled: boolean) =>
+    command<Record<string, never>>('set_background_service', { enabled }),
+  setWcProjectId: (projectId: string) =>
+    command<Record<string, never>>('set_wc_project_id', { project_id: projectId }),
+
   // --- Method plugin tambahan (Kotlin), fallback jujur di browser ---
 
   relayStart: async (url: string): Promise<void> => {
@@ -369,5 +560,59 @@ export const bridge = {
     requireNative();
     const res = await Native.biometricDisable();
     if (!res.ok) throw new Error(res.error || 'Gagal menonaktifkan unlock biometrik.');
+  },
+
+  // --- v1.1.0: method native plugin (Kotlin), fallback jujur di browser ---
+
+  scanQr: async (): Promise<{ text?: string; cancelled?: boolean; error?: string }> => {
+    if (!isNative) return { error: BROWSER_MSG };
+    return Native.scanQr();
+  },
+
+  notify: async (title: string, body: string, id?: number): Promise<boolean> => {
+    if (!isNative) return false;
+    try {
+      const res = await Native.notify({ title, body, ...(id !== undefined ? { id } : {}) });
+      return !!res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  requestNotificationPermission: async (): Promise<boolean> => {
+    if (!isNative) return false;
+    try {
+      return !!(await Native.requestNotificationPermission()).granted;
+    } catch {
+      return false;
+    }
+  },
+
+  setBackgroundService: async (enabled: boolean, relayUrl: string): Promise<void> => {
+    requireNative();
+    const res = await Native.setBackgroundService({ enabled, relayUrl });
+    if (!res.ok) throw new Error(res.error || 'Gagal mengubah layanan latar belakang.');
+  },
+
+  backgroundStatus: async (): Promise<{ running: boolean; relayConnected: boolean }> => {
+    if (!isNative) return { running: false, relayConnected: false };
+    try {
+      return await Native.backgroundStatus();
+    } catch {
+      return { running: false, relayConnected: false };
+    }
+  },
+
+  saveBackupFile: async (filename: string, contentBase64: string): Promise<void> => {
+    requireNative();
+    const res = await Native.saveBackupFile({ filename, contentBase64 });
+    if (!res.ok) throw new Error(res.error || 'Gagal menyimpan file backup.');
+  },
+
+  pickBackupFile: async (): Promise<{
+    filename?: string; contentBase64?: string; cancelled?: boolean; error?: string;
+  }> => {
+    if (!isNative) return { error: BROWSER_MSG };
+    return Native.pickBackupFile();
   },
 };

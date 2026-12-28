@@ -17,7 +17,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .timeout_write(Duration::from_secs(10))
-        .user_agent("NEXORA-Wallet/1.0.1")
+        .user_agent("NEXORA-Wallet/1.1.0")
         .build()
 }
 
@@ -245,6 +245,51 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Decode base64 standar (dengan/tanpa padding, whitespace diabaikan).
+pub fn base64_decode(text: &str) -> WalletResult<Vec<u8>> {
+    let cleaned: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::with_capacity(cleaned.len());
+    for byte in &cleaned {
+        if *byte == b'=' {
+            break;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => {
+                return Err(WalletError::InvalidInput(
+                    "data base64 tidak valid".into(),
+                ))
+            }
+        };
+        values.push(value);
+    }
+    if values.len() % 4 == 1 {
+        return Err(WalletError::InvalidInput("data base64 tidak valid".into()));
+    }
+    let mut out = Vec::new();
+    for chunk in values.chunks(4) {
+        let n = chunk
+            .iter()
+            .fold(0u32, |acc, v| (acc << 6) | *v as u32)
+            << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +308,18 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn base64_decode_vectors() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert!(base64_decode("!!!").is_err());
+        let data: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
     }
 
     #[test]

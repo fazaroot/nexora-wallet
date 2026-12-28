@@ -29,3 +29,6 @@ zeroize.workspace = true
 jni = "0.21"
 ureq = { version = "2", features = ["json", "tls"] }
 hex.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -12,3 +12,5 @@ sha3 = "0.10"
 hex.workspace = true
 alloy-primitives = "0.8"
 k256 = { version = "0.13", features = ["ecdsa"] }
+serde_json.workspace = true
+serde.workspace = true

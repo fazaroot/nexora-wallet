@@ -7,6 +7,9 @@
 //! - Signing hanya setelah password re-auth (send/swap), lokal.
 //! - Seed sesi di-zeroize saat lock.
 
+mod backup_wc;
+mod chain_tokens;
+mod features;
 mod mcp_exec;
 mod net;
 mod ops;
@@ -18,9 +21,14 @@ use wallet_core::{AddressEntry, WalletError, WalletResult};
 use wallet_storage::Storage;
 use zeroize::Zeroizing;
 
+struct Session {
+    seed: Zeroizing<[u8; 64]>,
+    wallet_id: i64,
+}
+
 pub struct App {
     pub storage: Storage,
-    session_seed: Mutex<Option<Zeroizing<[u8; 64]>>>,
+    session: Mutex<Option<Session>>,
 }
 
 impl App {
@@ -30,7 +38,7 @@ impl App {
         let db_path: PathBuf = data_dir.join("nexora-wallet.db");
         Ok(App {
             storage: Storage::open(&db_path)?,
-            session_seed: Mutex::new(None),
+            session: Mutex::new(None),
         })
     }
 
@@ -38,49 +46,151 @@ impl App {
     pub fn in_memory() -> Self {
         App {
             storage: Storage::open_in_memory().unwrap(),
-            session_seed: Mutex::new(None),
+            session: Mutex::new(None),
         }
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.session_seed.lock().unwrap().is_some()
+        self.session.lock().unwrap().is_some()
     }
 
-    fn set_session(&self, seed: Zeroizing<[u8; 64]>) {
-        *self.session_seed.lock().unwrap() = Some(seed);
+    fn set_session(&self, seed: Zeroizing<[u8; 64]>, wallet_id: i64) {
+        *self.session.lock().unwrap() = Some(Session { seed, wallet_id });
     }
 
     pub fn lock(&self) {
-        let mut guard = self.session_seed.lock().unwrap();
-        if let Some(mut seed) = guard.take() {
+        let mut guard = self.session.lock().unwrap();
+        if let Some(mut session) = guard.take() {
             // Zeroizing menimpa saat drop; timpa eksplisit juga.
-            seed.iter_mut().for_each(|b| *b = 0);
+            session.seed.iter_mut().for_each(|b| *b = 0);
         }
     }
 
     /// Salinan seed sesi (untuk derivasi alamat/balance).
     pub fn session_seed(&self) -> WalletResult<Zeroizing<[u8; 64]>> {
-        let guard = self.session_seed.lock().unwrap();
+        let guard = self.session.lock().unwrap();
         match &*guard {
-            Some(seed) => Ok(Zeroizing::new(**seed)),
+            Some(session) => Ok(Zeroizing::new(*session.seed)),
             None => Err(WalletError::Locked),
         }
     }
 
-    /// Seed dari password re-auth: dekripsi vault dan pastikan cocok
-    /// dengan sesi. Dipakai sebelum signing apa pun.
-    pub fn seed_from_password(&self, password: &str) -> WalletResult<Zeroizing<[u8; 64]>> {
+    /// Id wallet sesi yang sedang terbuka.
+    pub fn session_wallet_id(&self) -> WalletResult<i64> {
+        let guard = self.session.lock().unwrap();
+        match &*guard {
+            Some(session) => Ok(session.wallet_id),
+            None => Err(WalletError::Locked),
+        }
+    }
+
+    /// Id wallet aktif terakhir (persisten, untuk unlock tanpa id dan
+    /// polling alamat publik). None bila belum ada wallet.
+    pub fn active_wallet_id(&self) -> WalletResult<Option<i64>> {
+        self.storage.active_wallet_id()
+    }
+
+    /// Dekripsi wallet tertentu dengan password-nya; kembalikan seed.
+    /// Password salah -> WrongPassword, sesi tidak berubah.
+    pub fn seed_for_wallet(
+        &self,
+        wallet_id: i64,
+        password: &str,
+    ) -> WalletResult<Zeroizing<[u8; 64]>> {
         let blob = self
             .storage
-            .load_vault()?
-            .ok_or(WalletError::VaultNotFound)?;
+            .wallet_blob(wallet_id)?
+            .ok_or_else(|| WalletError::NotFound(format!("wallet id {wallet_id}")))?;
         let mnemonic = wallet_crypto::decrypt_vault(&blob, password)?;
-        let seed = wallet_crypto::mnemonic_to_seed(&mnemonic)?;
+        wallet_crypto::mnemonic_to_seed(&mnemonic)
+    }
+
+    /// Seed dari password re-auth: dekripsi wallet sesi dan pastikan
+    /// cocok dengan sesi. Dipakai sebelum signing apa pun.
+    pub fn seed_from_password(&self, password: &str) -> WalletResult<Zeroizing<[u8; 64]>> {
+        let wallet_id = self.session_wallet_id()?;
+        let seed = self.seed_for_wallet(wallet_id, password)?;
         let session = self.session_seed()?;
         if *seed != *session {
             return Err(WalletError::WrongPassword);
         }
         Ok(seed)
+    }
+
+    /// Daftar wallet untuk kontrak JSON: [{id,name,active,created_at}].
+    pub fn wallets_json(&self) -> WalletResult<Value> {
+        let active = self.storage.active_wallet_id()?;
+        let wallets: Vec<Value> = self
+            .storage
+            .list_wallets()?
+            .into_iter()
+            .map(|w| {
+                json!({
+                    "id": w.id,
+                    "name": w.name,
+                    "active": Some(w.id) == active,
+                    "created_at": w.created_at,
+                })
+            })
+            .collect();
+        Ok(json!(wallets))
+    }
+
+    /// Cache alamat publik (tanpa secret) wallet ini untuk polling
+    /// notifikasi tanpa unlock.
+    pub fn cache_public_addresses(
+        &self,
+        wallet_id: i64,
+        addresses: &[AddressEntry],
+    ) -> WalletResult<()> {
+        let rows: Vec<(String, String, String)> = addresses
+            .iter()
+            .map(|a| (a.network_id.clone(), a.symbol.clone(), a.address.clone()))
+            .collect();
+        self.storage.replace_public_addresses(wallet_id, &rows)
+    }
+
+    /// Buka sesi untuk wallet yang seed-nya sudah terverifikasi:
+    /// jadikan aktif, cache alamat publik, kembalikan alamat.
+    fn open_session(
+        &self,
+        wallet_id: i64,
+        seed: Zeroizing<[u8; 64]>,
+    ) -> WalletResult<Vec<AddressEntry>> {
+        let addresses = self.addresses_for_seed(&seed)?;
+        self.storage.set_active_wallet(wallet_id, &net::now_iso())?;
+        self.cache_public_addresses(wallet_id, &addresses)?;
+        self.set_session(seed, wallet_id);
+        Ok(addresses)
+    }
+
+    /// Custom token wallet sesi.
+    pub fn session_custom_tokens(
+        &self,
+    ) -> WalletResult<Vec<wallet_token_manager::CustomToken>> {
+        self.storage.list_custom_tokens(self.session_wallet_id()?)
+    }
+
+    /// Catat riwayat transaksi untuk wallet sesi.
+    pub fn record_transaction(
+        &self,
+        network: &str,
+        tx_hash: &str,
+        direction: &str,
+        amount: String,
+        fee: String,
+    ) -> WalletResult<()> {
+        self.storage.upsert_transaction(&wallet_storage::TransactionRecord {
+            id: 0,
+            wallet_id: Some(self.session_wallet_id()?),
+            network: network.to_string(),
+            tx_hash: tx_hash.to_string(),
+            direction: direction.to_string(),
+            amount,
+            fee,
+            status: "pending".to_string(),
+            created_at: net::now_iso(),
+        })
     }
 
     pub fn testnets_enabled(&self) -> bool {
@@ -221,6 +331,15 @@ impl App {
     }
 
     fn status_json(&self) -> WalletResult<Value> {
+        let active_id = self.storage.active_wallet_id()?;
+        let active_name = match active_id {
+            Some(id) => self
+                .storage
+                .wallet_by_id(id)?
+                .map(|w| json!(w.name))
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        };
         Ok(json!({
             "vault_exists": self.storage.vault_exists()?,
             "locked": !self.is_unlocked(),
@@ -228,7 +347,19 @@ impl App {
             "auto_lock_minutes": self.storage.auto_lock_minutes()?,
             "testnets_enabled": self.testnets_enabled(),
             "version": wallet_core::APP_VERSION,
+            "wallets": self.wallets_json()?,
+            "active_wallet_id": active_id,
+            "active_wallet_name": active_name,
         }))
+    }
+
+    pub fn bool_setting(&self, key: &str, default: bool) -> bool {
+        self.storage
+            .get_setting(key)
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(default)
     }
 
     fn settings_json(&self) -> WalletResult<Value> {
@@ -244,6 +375,10 @@ impl App {
             "auto_lock_minutes": self.storage.auto_lock_minutes()?,
             "rpc_urls": rpc_urls,
             "testnets_enabled": self.testnets_enabled(),
+            "notifications_enabled": self.bool_setting("notifications_enabled", true),
+            "background_service_enabled": self.bool_setting("background_service_enabled", false),
+            "wc_project_id": self.storage.get_setting("wc_project_id")?
+                .unwrap_or_else(|| wallet_storage::DEFAULT_WC_PROJECT_ID.to_string()),
         }))
     }
 
@@ -320,17 +455,16 @@ impl App {
             "refresh_history" => ops::get_history(self, true),
             "add_custom_token" => ops::add_custom_token(self, payload),
             "list_custom_tokens" => {
-                self.session_seed()?;
-                Ok(json!({ "tokens": self.storage.list_custom_tokens()? }))
+                Ok(json!({ "tokens": self.session_custom_tokens()? }))
             }
             "remove_custom_token" => {
-                self.session_seed()?;
-                self.storage.remove_custom_token(require_id(payload)?)?;
+                let wallet_id = self.session_wallet_id()?;
+                self.storage.remove_custom_token(wallet_id, require_id(payload)?)?;
                 Ok(json!({}))
             }
             "toggle_favorite_token" => {
-                self.session_seed()?;
-                let token = self.storage.toggle_favorite_token(require_id(payload)?)?;
+                let wallet_id = self.session_wallet_id()?;
+                let token = self.storage.toggle_favorite_token(wallet_id, require_id(payload)?)?;
                 Ok(json!({ "token": token }))
             }
             "validate_contract_address" => {
@@ -419,67 +553,237 @@ impl App {
                 Ok(json!({ "request_log": log }))
             }
             "list_drafts" => {
-                self.session_seed()?;
-                Ok(json!({ "drafts": self.storage.list_drafts()? }))
+                let wallet_id = self.session_wallet_id()?;
+                Ok(json!({ "drafts": self.storage.list_drafts(wallet_id)? }))
             }
             "dismiss_draft" => {
-                self.session_seed()?;
-                self.storage.dismiss_draft(require_id(payload)?)?;
+                let wallet_id = self.session_wallet_id()?;
+                self.storage.dismiss_draft(wallet_id, require_id(payload)?)?;
                 Ok(json!({}))
             }
+            // ---- v1.1.0 ----
+            "list_wallets" => Ok(json!({
+                "wallets": self.wallets_json()?,
+                "active_wallet_id": self.storage.active_wallet_id()?,
+            })),
+            "switch_wallet" => self.cmd_switch_wallet(payload),
+            "rename_wallet" => self.cmd_rename_wallet(payload),
+            "delete_wallet" => self.cmd_delete_wallet(payload),
+            "public_addresses" => self.cmd_public_addresses(),
+            "list_contacts" => features::list_contacts(self),
+            "add_contact" => features::add_contact(self, payload),
+            "update_contact" => features::update_contact(self, payload),
+            "delete_contact" => features::delete_contact(self, payload),
+            "check_recipient" => features::check_recipient(self, payload),
+            "list_approvals" => features::list_approvals(self),
+            "check_approval" => features::check_approval(self, payload),
+            "revoke_preview" => features::revoke_preview(self, payload),
+            "revoke_execute" => features::revoke_execute(self, payload),
+            "price_history" => features::price_history(self, payload),
+            "portfolio_history" => features::portfolio_history(self),
+            "spl_tokens" => chain_tokens::spl_tokens(self),
+            "spl_send_preview" => chain_tokens::spl_send_preview(self, payload),
+            "spl_send_execute" => chain_tokens::spl_send_execute(self, payload),
+            "trc20_tokens" => chain_tokens::trc20_tokens(self),
+            "trc20_send_preview" => chain_tokens::trc20_send_preview(self, payload),
+            "trc20_send_execute" => chain_tokens::trc20_send_execute(self, payload),
+            "backup_export" => backup_wc::backup_export(self, payload),
+            "backup_preview" => backup_wc::backup_preview(self, payload),
+            "backup_import" => backup_wc::backup_import(self, payload),
+            "wc_personal_sign" => backup_wc::wc_personal_sign(self, payload),
+            "wc_sign_typed_data" => backup_wc::wc_sign_typed_data(self, payload),
+            "wc_send_transaction" => backup_wc::wc_send_transaction(self, payload),
+            "set_notifications" => self.cmd_set_bool_setting(payload, "notifications_enabled"),
+            "set_background_service" => {
+                self.cmd_set_bool_setting(payload, "background_service_enabled")
+            }
+            "set_wc_project_id" => self.cmd_set_wc_project_id(payload),
             other => Err(WalletError::InvalidInput(format!(
                 "command '{other}' tidak dikenal"
             ))),
         }
     }
 
-    fn cmd_create_wallet(&self, payload: &Value) -> WalletResult<Value> {
-        if self.storage.vault_exists()? {
-            return Err(WalletError::VaultAlreadyExists);
+    /// Nama wallet dari payload atau default "Wallet N" yang belum dipakai.
+    fn wallet_name_from_payload(&self, payload: &Value) -> WalletResult<String> {
+        if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return validate_wallet_name(trimmed);
+            }
         }
+        let existing = self.storage.list_wallets()?;
+        let mut n = existing.len() + 1;
+        loop {
+            let candidate = format!("Wallet {n}");
+            if !existing.iter().any(|w| w.name == candidate) {
+                return Ok(candidate);
+            }
+            n += 1;
+        }
+    }
+
+    fn cmd_create_wallet(&self, payload: &Value) -> WalletResult<Value> {
+        // Multi-wallet: boleh membuat wallet tambahan walau sudah ada.
         let password = require_str(payload, "password")?;
         wallet_core::validate_password(password)?;
         let word_count = payload
             .get("word_count")
             .and_then(|v| v.as_u64())
             .unwrap_or(12) as usize;
+        let name = self.wallet_name_from_payload(payload)?;
         let mnemonic = wallet_crypto::generate_mnemonic(word_count)?;
         let blob = wallet_crypto::encrypt_vault(&mnemonic, password)?;
-        self.storage.save_vault(&blob, &net::now_iso())?;
+        let wallet_id = self.storage.insert_wallet(&name, &blob, &net::now_iso())?;
         let seed = wallet_crypto::mnemonic_to_seed(&mnemonic)?;
-        let addresses = self.addresses_for_seed(&seed)?;
-        self.set_session(seed);
+        let addresses = self.open_session(wallet_id, seed)?;
         // Mnemonic dikembalikan SEKALI untuk backup offline pengguna.
-        Ok(json!({ "mnemonic": mnemonic.as_str(), "addresses": addresses }))
+        Ok(json!({
+            "mnemonic": mnemonic.as_str(),
+            "addresses": addresses,
+            "wallet_id": wallet_id,
+            "wallets": self.wallets_json()?,
+        }))
     }
 
     fn cmd_import_wallet(&self, payload: &Value) -> WalletResult<Value> {
-        if self.storage.vault_exists()? {
-            return Err(WalletError::VaultAlreadyExists);
-        }
+        // Multi-wallet: impor tambahan diperbolehkan, wallet lama utuh.
         let password = require_str(payload, "password")?;
         wallet_core::validate_password(password)?;
         let mnemonic_input = require_str(payload, "mnemonic")?;
         let mnemonic = wallet_crypto::validate_mnemonic(mnemonic_input)?;
+        let name = self.wallet_name_from_payload(payload)?;
         let blob = wallet_crypto::encrypt_vault(&mnemonic, password)?;
-        self.storage.save_vault(&blob, &net::now_iso())?;
+        let wallet_id = self.storage.insert_wallet(&name, &blob, &net::now_iso())?;
         let seed = wallet_crypto::mnemonic_to_seed(&mnemonic)?;
-        let addresses = self.addresses_for_seed(&seed)?;
-        self.set_session(seed);
-        Ok(json!({ "addresses": addresses }))
+        let addresses = self.open_session(wallet_id, seed)?;
+        Ok(json!({
+            "addresses": addresses,
+            "wallet_id": wallet_id,
+            "wallets": self.wallets_json()?,
+        }))
     }
 
     fn cmd_unlock(&self, payload: &Value) -> WalletResult<Value> {
         let password = require_str(payload, "password")?;
-        let blob = self
+        // Tanpa wallet_id = wallet aktif terakhir (biometric unlock lama
+        // memanggil persis bentuk ini).
+        let wallet_id = match payload.get("wallet_id").and_then(|v| v.as_i64()) {
+            Some(id) => id,
+            None => self
+                .storage
+                .active_wallet_id()?
+                .ok_or(WalletError::VaultNotFound)?,
+        };
+        let seed = self.seed_for_wallet(wallet_id, password)?;
+        let addresses = self.open_session(wallet_id, seed)?;
+        Ok(json!({
+            "addresses": addresses,
+            "wallet_id": wallet_id,
+            "wallets": self.wallets_json()?,
+        }))
+    }
+
+    fn cmd_switch_wallet(&self, payload: &Value) -> WalletResult<Value> {
+        let wallet_id = payload
+            .get("wallet_id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| WalletError::InvalidInput("field 'wallet_id' wajib angka".into()))?;
+        let password = require_str(payload, "password")?;
+        // Password wallet tujuan; sesi lama hanya berganti bila cocok.
+        let seed = self.seed_for_wallet(wallet_id, password)?;
+        let addresses = self.open_session(wallet_id, seed)?;
+        Ok(json!({
+            "addresses": addresses,
+            "wallet_id": wallet_id,
+            "wallets": self.wallets_json()?,
+        }))
+    }
+
+    fn cmd_rename_wallet(&self, payload: &Value) -> WalletResult<Value> {
+        self.session_seed()?; // wajib unlocked
+        let id = require_id(payload)?;
+        let name = validate_wallet_name(require_str(payload, "name")?.trim())?;
+        self.storage.rename_wallet(id, &name)?;
+        Ok(json!({ "wallets": self.wallets_json()? }))
+    }
+
+    fn cmd_delete_wallet(&self, payload: &Value) -> WalletResult<Value> {
+        let id = require_id(payload)?;
+        let password = require_str(payload, "password")?;
+        // Password harus cocok dengan wallet yang dihapus.
+        let _seed = self.seed_for_wallet(id, password)?;
+        let was_active = self.storage.active_wallet_id()? == Some(id);
+        let was_session = self.session_wallet_id().ok() == Some(id);
+        self.storage.delete_wallet(id)?;
+        if was_session {
+            self.lock();
+        }
+        if was_active {
+            // Aktif pindah ke wallet lain bila ada; sesi tetap terkunci
+            // bila wallet sesi yang dihapus (wajib unlock wallet baru).
+            match self.storage.list_wallets()?.first() {
+                Some(next) => {
+                    let next_id = next.id;
+                    self.storage.set_active_wallet(next_id, &net::now_iso())?;
+                }
+                None => self.storage.clear_active_wallet()?,
+            }
+        }
+        Ok(json!({
+            "wallets": self.wallets_json()?,
+            "active_wallet_id": self.storage.active_wallet_id()?,
+        }))
+    }
+
+    fn cmd_public_addresses(&self) -> WalletResult<Value> {
+        // TANPA unlock: hanya cache alamat publik wallet aktif.
+        let Some(active_id) = self.storage.active_wallet_id()? else {
+            return Ok(json!({ "wallet_name": Value::Null, "addresses": [] }));
+        };
+        let wallet = self.storage.wallet_by_id(active_id)?;
+        let addresses: Vec<Value> = self
             .storage
-            .load_vault()?
-            .ok_or(WalletError::VaultNotFound)?;
-        let mnemonic = wallet_crypto::decrypt_vault(&blob, password)?;
-        let seed = wallet_crypto::mnemonic_to_seed(&mnemonic)?;
-        let addresses = self.addresses_for_seed(&seed)?;
-        self.set_session(seed);
-        Ok(json!({ "addresses": addresses }))
+            .list_public_addresses(active_id)?
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "network_id": a.network_id,
+                    "symbol": a.symbol,
+                    "address": a.address,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "wallet_name": wallet.map(|w| w.name),
+            "addresses": addresses,
+        }))
+    }
+
+    fn cmd_set_bool_setting(&self, payload: &Value, key: &str) -> WalletResult<Value> {
+        self.session_seed()?; // wajib unlocked
+        let enabled = payload
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| WalletError::InvalidInput("enabled wajib boolean".into()))?;
+        self.storage.set_setting(key, if enabled { "1" } else { "0" })?;
+        Ok(json!({ key: enabled }))
+    }
+
+    fn cmd_set_wc_project_id(&self, payload: &Value) -> WalletResult<Value> {
+        self.session_seed()?; // wajib unlocked
+        let project_id = require_str(payload, "project_id")?.trim();
+        if project_id.len() > 128
+            || !project_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(WalletError::InvalidInput(
+                "project id WalletConnect hanya boleh huruf/angka/-/_ (maks 128)".into(),
+            ));
+        }
+        self.storage.set_setting("wc_project_id", project_id)?;
+        Ok(json!({ "wc_project_id": project_id }))
     }
 }
 
@@ -495,6 +799,16 @@ pub fn require_id(payload: &Value) -> WalletResult<i64> {
         .get("id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| WalletError::InvalidInput("field 'id' wajib angka".into()))
+}
+
+pub fn validate_wallet_name(name: &str) -> WalletResult<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Err(WalletError::InvalidInput(
+            "nama wallet wajib 1-64 karakter".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Bungkus hasil command jadi JSON reply bridge.
@@ -630,14 +944,24 @@ mod tests {
         assert_eq!(addresses[0]["address"], "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu");
         assert_eq!(addresses[2]["address"], "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
 
-        // Impor kedua ditolak (vault tidak tertimpa).
-        assert!(app
+        // Impor kedua = wallet tambahan (multi-wallet), yang pertama utuh.
+        let second = app
             .handle_command(&json!({
                 "cmd": "import_wallet",
                 "mnemonic": TEST_MNEMONIC,
-                "password": "password-uji-123",
+                "password": "password-kedua-456",
+                "name": "Wallet Kedua",
             }))
-            .is_err());
+            .unwrap();
+        assert_eq!(second["wallets"].as_array().unwrap().len(), 2);
+        let first_id = imported["wallet_id"].as_i64().unwrap();
+        let second_id = second["wallet_id"].as_i64().unwrap();
+        assert_ne!(first_id, second_id);
+        // Kembali ke wallet pertama untuk sisa alur unlock di bawah.
+        app.handle_command(&json!({
+            "cmd": "switch_wallet", "wallet_id": first_id, "password": "password-uji-123",
+        }))
+        .unwrap();
 
         app.handle_command(&json!({"cmd": "lock"})).unwrap();
         assert!(app.handle_command(&json!({"cmd": "get_addresses"})).is_err());
@@ -651,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn create_wallet_returns_mnemonic_once_and_rejects_second() {
+    fn create_wallet_returns_mnemonic_and_allows_additional() {
         let app = App::in_memory();
         let created = app
             .handle_command(&json!({
@@ -659,11 +983,207 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(created["mnemonic"].as_str().unwrap().split_whitespace().count(), 12);
+        assert_eq!(created["wallets"][0]["name"], "Wallet 1");
+        assert_eq!(created["wallets"][0]["active"], true);
+        // Wallet tambahan boleh dibuat; nama default berikutnya.
+        let second = app
+            .handle_command(&json!({
+                "cmd": "create_wallet", "password": "password-uji-456", "word_count": 12,
+            }))
+            .unwrap();
+        assert_eq!(second["wallets"].as_array().unwrap().len(), 2);
+        assert_eq!(second["wallets"][1]["name"], "Wallet 2");
+        assert_eq!(second["wallets"][1]["active"], true);
+    }
+
+    const TEST_MNEMONIC_2: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    #[test]
+    fn multi_wallet_switch_rename_delete_and_active_unlock() {
+        let app = App::in_memory();
+        let first = app
+            .handle_command(&json!({
+                "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC,
+                "password": "password-pertama-1", "name": "Utama",
+            }))
+            .unwrap();
+        let first_id = first["wallet_id"].as_i64().unwrap();
+        let second = app
+            .handle_command(&json!({
+                "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC_2,
+                "password": "password-kedua-2", "name": "Cadangan",
+            }))
+            .unwrap();
+        let second_id = second["wallet_id"].as_i64().unwrap();
+        // Alamat kedua wallet berbeda.
+        assert_ne!(
+            first["addresses"][2]["address"], second["addresses"][2]["address"]
+        );
+        // Status memuat daftar + aktif.
+        let status = app.handle_command(&json!({"cmd": "status"})).unwrap();
+        assert_eq!(status["wallets"].as_array().unwrap().len(), 2);
+        assert_eq!(status["active_wallet_id"], second_id);
+        assert_eq!(status["active_wallet_name"], "Cadangan");
+
+        // Switch dengan password salah ditolak, sesi tidak berubah.
         assert!(app
             .handle_command(&json!({
-                "cmd": "create_wallet", "password": "password-uji-123", "word_count": 12,
+                "cmd": "switch_wallet", "wallet_id": first_id, "password": "password-kedua-2",
             }))
             .is_err());
+        assert_eq!(app.session_wallet_id().unwrap(), second_id);
+        // Switch benar.
+        let switched = app
+            .handle_command(&json!({
+                "cmd": "switch_wallet", "wallet_id": first_id, "password": "password-pertama-1",
+            }))
+            .unwrap();
+        assert_eq!(switched["addresses"][2]["address"], "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
+
+        // Rename wajib unlocked.
+        let renamed = app
+            .handle_command(&json!({"cmd": "rename_wallet", "id": second_id, "name": "Tabungan"}))
+            .unwrap();
+        assert_eq!(renamed["wallets"][1]["name"], "Tabungan");
+        app.handle_command(&json!({"cmd": "lock"})).unwrap();
+        assert!(app
+            .handle_command(&json!({"cmd": "rename_wallet", "id": second_id, "name": "X"}))
+            .is_err());
+
+        // Unlock tanpa wallet_id membuka wallet aktif terakhir (pertama),
+        // seperti biometric unlock lama.
+        let unlocked = app
+            .handle_command(&json!({"cmd": "unlock", "password": "password-pertama-1"}))
+            .unwrap();
+        assert_eq!(unlocked["wallet_id"], first_id);
+        // Password wallet lain tidak membuka wallet aktif.
+        app.handle_command(&json!({"cmd": "lock"})).unwrap();
+        assert!(app
+            .handle_command(&json!({"cmd": "unlock", "password": "password-kedua-2"}))
+            .is_err());
+        // Unlock eksplisit ke wallet kedua.
+        let unlocked2 = app
+            .handle_command(&json!({
+                "cmd": "unlock", "wallet_id": second_id, "password": "password-kedua-2",
+            }))
+            .unwrap();
+        assert_eq!(unlocked2["wallet_id"], second_id);
+
+        // Hapus dengan password salah ditolak.
+        assert!(app
+            .handle_command(&json!({
+                "cmd": "delete_wallet", "id": second_id, "password": "password-pertama-1",
+            }))
+            .is_err());
+        assert_eq!(
+            app.handle_command(&json!({"cmd": "list_wallets"})).unwrap()["wallets"]
+                .as_array().unwrap().len(),
+            2
+        );
+        // Hapus wallet aktif/sesi: sesi terkunci, aktif pindah ke pertama.
+        let deleted = app
+            .handle_command(&json!({
+                "cmd": "delete_wallet", "id": second_id, "password": "password-kedua-2",
+            }))
+            .unwrap();
+        assert_eq!(deleted["wallets"].as_array().unwrap().len(), 1);
+        assert_eq!(deleted["active_wallet_id"], first_id);
+        assert!(!app.is_unlocked());
+        // Wallet pertama masih bisa dibuka dengan password-nya.
+        let again = app
+            .handle_command(&json!({"cmd": "unlock", "password": "password-pertama-1"}))
+            .unwrap();
+        assert_eq!(again["wallet_id"], first_id);
+    }
+
+    #[test]
+    fn public_addresses_and_new_settings() {
+        let app = App::in_memory();
+        // Belum ada wallet: kosong, bukan error.
+        let empty = app.handle_command(&json!({"cmd": "public_addresses"})).unwrap();
+        assert_eq!(empty["addresses"].as_array().unwrap().len(), 0);
+        app.handle_command(&json!({
+            "cmd": "import_wallet", "mnemonic": TEST_MNEMONIC,
+            "password": "password-uji-123", "name": "Utama",
+        }))
+        .unwrap();
+        app.handle_command(&json!({"cmd": "lock"})).unwrap();
+        // Tanpa unlock tetap terbaca dari cache.
+        let public = app.handle_command(&json!({"cmd": "public_addresses"})).unwrap();
+        assert_eq!(public["wallet_name"], "Utama");
+        let addresses = public["addresses"].as_array().unwrap();
+        assert_eq!(addresses.len(), 7);
+        assert!(addresses.iter().any(|a| {
+            a["network_id"] == "bnb"
+                && a["address"] == "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        }));
+        // Setting baru wajib unlocked.
+        assert!(app
+            .handle_command(&json!({"cmd": "set_notifications", "enabled": false}))
+            .is_err());
+        app.handle_command(&json!({"cmd": "unlock", "password": "password-uji-123"}))
+            .unwrap();
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["notifications_enabled"], true);
+        assert_eq!(settings["background_service_enabled"], false);
+        assert_eq!(settings["wc_project_id"], "aca2201c867450561da0bef88fa3da49");
+        app.handle_command(&json!({"cmd": "set_notifications", "enabled": false})).unwrap();
+        app.handle_command(&json!({"cmd": "set_background_service", "enabled": true})).unwrap();
+        app.handle_command(&json!({"cmd": "set_wc_project_id", "project_id": "abc123XYZ"})).unwrap();
+        assert!(app
+            .handle_command(&json!({"cmd": "set_wc_project_id", "project_id": "tidak valid!"}))
+            .is_err());
+        let settings = app.handle_command(&json!({"cmd": "get_settings"})).unwrap();
+        assert_eq!(settings["notifications_enabled"], false);
+        assert_eq!(settings["background_service_enabled"], true);
+        assert_eq!(settings["wc_project_id"], "abc123XYZ");
+    }
+
+    #[test]
+    fn migrated_v102_wallet_unlocks_without_wallet_id() {
+        // Simulasikan install-over: folder data berisi DB skema lama
+        // dengan vault asli terenkripsi password pengguna.
+        let dir = std::env::temp_dir().join(format!(
+            "nexora-ffi-migration-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = wallet_crypto::encrypt_vault(TEST_MNEMONIC, "password-lama-123").unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.join("nexora-wallet.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE vault (id INTEGER PRIMARY KEY CHECK (id = 1), blob BLOB NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO settings(key, value) VALUES ('relay_url', 'https://wallet.xcode.eu.org/mcp');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vault(id, blob, created_at) VALUES (1, ?1, '2026-12-28T10:00:00Z')",
+                rusqlite::params![blob],
+            )
+            .unwrap();
+        }
+        let app = App::open(&dir).unwrap();
+        let status = app.handle_command(&json!({"cmd": "status"})).unwrap();
+        assert_eq!(status["vault_exists"], true);
+        assert_eq!(status["wallets"][0]["name"], "Wallet Utama");
+        assert_eq!(status["active_wallet_name"], "Wallet Utama");
+        // Unlock bentuk lama (tanpa wallet_id, seperti biometric).
+        let unlocked = app
+            .handle_command(&json!({"cmd": "unlock", "password": "password-lama-123"}))
+            .unwrap();
+        assert_eq!(
+            unlocked["addresses"][2]["address"],
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+        // Alamat publik kini ter-cache untuk polling tanpa unlock.
+        app.handle_command(&json!({"cmd": "lock"})).unwrap();
+        let public = app.handle_command(&json!({"cmd": "public_addresses"})).unwrap();
+        assert_eq!(public["addresses"].as_array().unwrap().len(), 7);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
